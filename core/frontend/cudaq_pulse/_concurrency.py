@@ -457,16 +457,24 @@ class _AtOnce:
         lo = self._window(node)[0] + dt
         span = self._span(node)
         last = node.copies - 1
-        chosen: set[int] = set()
+        ranges = []
         for edge in edges:
             first = max(0, (edge - span - lo) // period + 1)
             final = min(last, -(-(edge + reach - lo) // period) - 1)
             if final >= first:
-                self._spend(final - first + 1)
-                chosen.update(range(first, final + 1))
+                ranges.append((first, final))
+        # Nearby edges reach the same copies: each is spent and played once.
+        chosen: list[list[int]] = []
+        for first, final in sorted(ranges):
+            if chosen and first <= chosen[-1][1] + 1:
+                chosen[-1][1] = max(chosen[-1][1], final)
+            else:
+                chosen.append([first, final])
+        self._spend(sum(final - first + 1 for first, final in chosen))
         return [
             (child, dt + j * period, (*path, (id(node.orig), j)))
-            for j in sorted(chosen)
+            for first, final in chosen
+            for j in range(first, final + 1)
             for child in node.body
         ]
 

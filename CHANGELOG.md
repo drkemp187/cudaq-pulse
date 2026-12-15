@@ -2102,6 +2102,11 @@ release's `## [X.Y.Z] - Unreleased`, in the pull request that makes it.
 
 ### Changed
 
+- **One `cudaq-pulse` wheel per CPython version: 3.12, 3.13, 3.14 and 3.15.**
+  They replace the one abi3 wheel per platform, so the extension is built
+  against the full C API and reads lists and tuples in place, which a
+  kernel's call guard does on every warm call. The free-threaded 3.14t
+  wheels are unchanged.
 - **`Link` and `Processor` print only what is not a default.** A `Link` with
   one field set printed all seven, and a `Processor` with two fields set
   printed all fifteen, again inside every `controller.usage(...)`. A `Link`
@@ -2800,8 +2805,9 @@ release's `## [X.Y.Z] - Unreleased`, in the pull request that makes it.
 - **Schedule plots look different.** `viz.plot_schedule`, `viz.save_schedule`
   and `timeline()` draw in the style of the documentation's figures: drives
   green, readouts rose, waits hatched grey and classical calls teal (colors
-  that stay apart under the common color-vision deficiencies), no box or
-  bar outlines, light gridlines, line 0 at the top, and the legend in one
+  that stay apart under the common color-vision deficiencies), no box,
+  a thin white edge between bars, light gridlines, line 0 at the top, and
+  the legend in one
   row above the plot. The rows, bars, labels and axis limits, and the
   functions' arguments, are as before, and matplotlib is still imported only
   when a plot is drawn.
@@ -3082,9 +3088,58 @@ release's `## [X.Y.Z] - Unreleased`, in the pull request that makes it.
   sets and what its default is, and the description of `classical_calls.py` is
   a whole sentence instead of stopping mid-sentence.
   `tests/test_benchmark_scripts.py` checks this for every script (#903).
+- **`detail().lines` gives each line its native frequency in a program with
+  runtime qudits.** `ScheduledKernel.detail()` left `native_frequency_hz` out
+  of the lines of a program whose qudits are bound per call (a `pulse.Qudit`
+  argument), so a controller backend could not reset each tone at the start of
+  a shot from `detail()` alone. Each line now has the frequency of its tone, as
+  the plain kernel on that qudit gives it. `export_to_controller()` is
+  unchanged: it still names the frequency as a symbol (#959).
 
 ### Fixed
 
+- **A classical function declared again reads the alias its string type hint
+  names as it is bound then.** Under `from __future__ import annotations`, a
+  hint's value was cached per module and annotation text for the life of the
+  process, so a notebook cell or a reloaded module that rebound an alias such
+  as `Syndrome = pulse.Length[pulse.Bits, 8]` and declared the function again
+  kept the old wire types, with no error.
+
+- **A pinned compile of a kernel with a `Qudit` or `Register` parameter says
+  why `.schedule`, `.metrics` and `.mlir()` need a call.** It said the kernel
+  had no quantum system and to pin one with `compile(k, quantum_system=qs)`,
+  which the user had done. It now says the kernel is built for the qudits and
+  list lengths each call passes. The `CompiledKernel` and `compile` docstrings
+  say, as the compilation guide does, that only a pinned kernel whose
+  parameters are all `float` is built when it is compiled.
+
+- **The `max_concurrent_drives` check counts each copy of a rolled loop
+  once.** Where nearby edges reached the same copies, it charged them
+  against its budget of 65536 once per edge, so nested rolled loops of
+  about 6,400 copies failed to compile with "would play more than 65536
+  copies of rolled loops one by one", at any limit.
+
+- **A kernel call refuses a `bool` for a `float` argument.** `k(q, True)` was
+  taken as an amplitude of 1.0, while `bind()` refuses a `bool`. A `bool` or
+  a NumPy bool is now an `InvalidTypeError` naming the argument, as a `str`
+  is.
+- **Calling a `cudaq_pulse.compile()` result in a kernel names the kernel to
+  call.** The tracer inlined `CompiledKernel.__call__` and the library code
+  under it, and failed with an error from that code: that the call had no
+  qudit handles, or, for a pinned compile, that `try` statements are not
+  supported. It is now a `CompilationError` at the call that says to call
+  the kernel itself.
+
+- **A compiled kernel is retraced when a global it read changes from `0.0`
+  to `-0.0`.** Its call guard compared values with `==`, and `0.0 == -0.0`,
+  so a kernel that used `math.copysign(1, AMP)` kept the sign it was traced
+  with. A float, a complex number, a `Decimal`, or a tuple or frozenset of
+  them, is now compared with its signs of zero (and a zero `0` that becomes
+  `0.0` is a change), and so is a list, dict or set that holds one at any
+  depth (as items, values, members or keys); a float or complex NumPy array
+  is compared by its bytes, read in place, at any strides. Warm calls cost
+  no more than they did: a container without a zero is still compared by
+  `==`, one with some by the objects it holds, read natively (#676).
 - **`play`, `delay`, `barrier` and `measure` in a kernel name the kernel
   operation to use.** These names from other pulse-programming tools
   got a "did you mean" for the closest name in scope, often the kernel

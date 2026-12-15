@@ -3788,6 +3788,10 @@ class PulseIREmitter:
                     or _uses_pulse_ops(call, owner=callable_val, strict=True)
                 )
             ):
+                if call.__module__ == "cudaq_pulse.kernel._kernel":
+                    from ._emit_errors import compiled_kernel_call
+
+                    raise compiled_kernel_call(callable_val)
                 if self._dict_items is not None:
                     self._dict_items.setdefault(call, call)
                 self._inline_helper(call, [callable_val, *call_args], kwargs)

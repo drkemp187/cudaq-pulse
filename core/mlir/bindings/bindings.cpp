@@ -26,12 +26,18 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
@@ -166,9 +172,9 @@ namespace {
 /// Item `index` of `list`, which has more items than that. Without the GIL
 /// another thread could replace and free a borrowed item, so the item is
 /// then a new reference; with it, the item is borrowed from `list`, which
-/// the caller keeps alive. Wheels build against the limited API
-/// (Py_LIMITED_API), where NB_LIST_GET_ITEM is PyList_GetItem, which can
-/// fail.
+/// the caller keeps alive. Under the limited API (Py_LIMITED_API), which
+/// the sources still compile against (tools/check-limited-api.py),
+/// NB_LIST_GET_ITEM is PyList_GetItem, which can fail.
 #ifdef Py_GIL_DISABLED
 nb::object listItem(nb::handle list, size_t index) {
   PyObject *item =
@@ -187,6 +193,1768 @@ nb::handle listItem(nb::handle list, size_t index) {
   return item;
 }
 #endif
+
+/// The length of the list `list`: read in place where the API allows.
+inline Py_ssize_t listSize(PyObject *list) {
+#ifdef Py_LIMITED_API
+  return PyList_Size(list);
+#else
+  return PyList_GET_SIZE(list);
+#endif
+}
+
+/// The first index from `i` below `n` where `x` and `y` hold other
+/// objects, or `n`: blocks of 8 by the bits of their addresses, or-ed,
+/// then one by one.
+inline Py_ssize_t firstDifferent(PyObject *const *x, PyObject *const *y,
+                                 Py_ssize_t i, Py_ssize_t n) {
+  for (; i + 8 <= n; i += 8) {
+    uintptr_t differ = 0;
+    for (int k = 0; k < 8; ++k)
+      differ |= reinterpret_cast<uintptr_t>(x[i + k]) ^
+                reinterpret_cast<uintptr_t>(y[i + k]);
+    if (differ)
+      break;
+  }
+  for (; i < n; ++i)
+    if (x[i] != y[i])
+      return i;
+  return n;
+}
+
+/// Whether a float or complex number `a` and one `b` of its exact type
+/// have the same bits: -0.0 is not 0.0, and a NaN is the same as itself.
+bool sameNumberBits(PyObject *a, PyObject *b, PyTypeObject *type) {
+  double x[2] = {0.0, 0.0}, y[2] = {0.0, 0.0};
+  if (type == &PyFloat_Type) {
+    x[0] = PyFloat_AsDouble(a);
+    y[0] = PyFloat_AsDouble(b);
+  } else {
+    x[0] = PyComplex_RealAsDouble(a);
+    x[1] = PyComplex_ImagAsDouble(a);
+    y[0] = PyComplex_RealAsDouble(b);
+    y[1] = PyComplex_ImagAsDouble(b);
+  }
+  return std::memcmp(x, y, sizeof x) == 0;
+}
+
+/// Whether `a` holds what its deep copy `b` was made from, for a kernel
+/// guard's check of a container that holds a zero (kernel/_guard.py), whose
+/// other sign `==` does not see. Lists, tuples and dicts (and subclasses
+/// that keep their `==`, walkedBase) of one length are walked (a dict's keys in
+/// order, by identity), and sets in step (their members by identity or bits);
+/// the same object, or an exact float or complex number of the same bits, is
+/// the same. Any other pair of objects is the same, with `compare`, when `==`
+/// says so and it is not a zero that changed its type (whose sign may
+/// differ); without it, never. False only says that it cannot tell. A
+/// borrowed item is held while `==` may run Python code.
+/// The list, tuple or dict that `type` is, or a subclass of that keeps its
+/// `==` (a namedtuple, a defaultdict), whose items sameObjects walks; null
+/// for any other type. kernel/_guard.py's _walked says the same.
+PyTypeObject *walkedBase(PyObject *a, PyTypeObject *type) {
+  if (type == &PyTuple_Type || type == &PyList_Type || type == &PyDict_Type)
+    return type;
+  PyTypeObject *base = PyTuple_Check(a)  ? &PyTuple_Type
+                       : PyList_Check(a) ? &PyList_Type
+                       : PyDict_Check(a) ? &PyDict_Type
+                                         : nullptr;
+  return base && PyType_GetSlot(type, Py_tp_richcompare) ==
+                     PyType_GetSlot(base, Py_tp_richcompare)
+             ? base
+             : nullptr;
+}
+
+bool sameObjects(PyObject *a, PyObject *b, bool compare, int depth,
+                 PyObject *tables);
+
+/// Whether each member of the small set `a` (16 members, sameSets) is, by
+/// identity or bits, one of its copy `b`'s (of one size), each matched
+/// once. A deep copy is built in the set's order and holds the same
+/// numbers, so a member is first tried in step by identity, then among the
+/// copy's members by identity, then by bits (a set that shrank no longer
+/// has its copy's order). An error (a set changed while it was read) is
+/// left for the caller to clear.
+bool sameMembers(PyObject *a, PyObject *b, int depth, PyObject *tables) {
+  constexpr size_t kHeld = 16;
+  PyObject *held[kHeld];
+  bool used[kHeld] = {};
+  size_t count = 0;
+  PyObject *itA = PyObject_GetIter(a), *itB = PyObject_GetIter(b);
+  bool same = itA && itB, ahead = false;
+  // Matches `member` to a free member held, by identity, or with `bits`
+  // by sameObjects too.
+  auto match = [&](PyObject *member, bool bits) {
+    for (size_t j = 0; j < count; ++j)
+      if (!used[j] &&
+          (member == held[j] ||
+           (bits && sameObjects(member, held[j], false, depth + 1, tables))))
+        return used[j] = true;
+    return false;
+  };
+  while (same) {
+    PyObject *member = PyIter_Next(itA);
+    if (!member)
+      break;
+    bool found = false;
+    if (ahead || count == kHeld) {
+      // Past the members held, or read ahead: in step no more.
+      found = !ahead && count == kHeld ? false : match(member, false);
+      if (!found && count == kHeld && !ahead) {
+        PyObject *next = PyIter_Next(itB);
+        found = next && (member == next ||
+                         sameObjects(member, next, false, depth + 1, tables));
+        Py_XDECREF(next);
+      } else if (!found) {
+        found = match(member, true);
+      }
+    } else {
+      // Its own place in the copy first: the same object, or the same bits
+      // (a deep-copied frozenset member is another object).
+      PyObject *next = PyIter_Next(itB);
+      if (next) {
+        held[count++] = next;
+        found = member == next ||
+                sameObjects(member, next, false, depth + 1, tables);
+        if (found)
+          used[count - 1] = true;
+      }
+      if (!found)
+        found = match(member, false);
+      if (!found) {
+        // Read the copy's members still unread, then any of them.
+        while (count < kHeld && (next = PyIter_Next(itB)))
+          held[count++] = next;
+        ahead = true;
+        found = match(member, false) || match(member, true);
+      }
+    }
+    Py_DECREF(member);
+    same = found;
+  }
+  Py_XDECREF(itA);
+  Py_XDECREF(itB);
+  for (size_t j = 0; j < count; ++j)
+    Py_DECREF(held[j]);
+  return same && !PyErr_Occurred();
+}
+
+/// A key that a set's lookup finds only where the set holds `target`
+/// itself: of its hash, and equal to that object alone. A member's own
+/// `==` does not know it (NotImplemented), so the set asks the key's.
+struct IdentityKey {
+  PyObject_HEAD Py_hash_t hash;
+  PyObject *target; // held
+};
+
+void identityKeyDealloc(PyObject *self) {
+  PyTypeObject *type = Py_TYPE(self);
+  PyObject_GC_UnTrack(self);
+  Py_CLEAR(reinterpret_cast<IdentityKey *>(self)->target);
+  reinterpret_cast<freefunc>(PyType_GetSlot(type, Py_tp_free))(self);
+  Py_DECREF(type);
+}
+
+Py_hash_t identityKeyHash(PyObject *self) {
+  return reinterpret_cast<IdentityKey *>(self)->hash;
+}
+
+int identityKeyTraverse(PyObject *self, visitproc visit, void *arg) {
+  Py_VISIT(Py_TYPE(self));
+  Py_VISIT(reinterpret_cast<IdentityKey *>(self)->target);
+  return 0;
+}
+
+int identityKeyClear(PyObject *self) {
+  Py_CLEAR(reinterpret_cast<IdentityKey *>(self)->target);
+  return 0;
+}
+
+/// Equal to its target alone, and of its type: a member that answers for
+/// the key by asking another object (NumPy's scalars ask the Python int or
+/// bool they convert to, which is the cached 0 or False) is told apart
+/// because the key's type has __array_ufunc__ = None, so NumPy leaves the
+/// comparison to the key, which then sees the scalar itself.
+PyObject *identityKeyCompare(PyObject *self, PyObject *other, int op) {
+  if (op != Py_EQ && op != Py_NE)
+    Py_RETURN_NOTIMPLEMENTED;
+  PyObject *target = reinterpret_cast<IdentityKey *>(self)->target;
+  bool same = target && other == target && Py_TYPE(other) == Py_TYPE(target);
+  return PyBool_FromLong((op == Py_EQ) == same);
+}
+
+/// IdentityKey's type, made when the module is (makeIdentityKeyType).
+PyTypeObject *gIdentityKeyType = nullptr;
+
+/// The flags of the types made here: they hold objects that may hold them
+/// back (a guarded set's member that holds the guard), so the collector
+/// visits them; and only this module makes them.
+constexpr unsigned kHeldFlags =
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_DISALLOW_INSTANTIATION;
+
+void makeIdentityKeyType() {
+  static PyType_Slot slots[] = {
+      {Py_tp_dealloc, reinterpret_cast<void *>(identityKeyDealloc)},
+      {Py_tp_hash, reinterpret_cast<void *>(identityKeyHash)},
+      {Py_tp_richcompare, reinterpret_cast<void *>(identityKeyCompare)},
+      {Py_tp_traverse, reinterpret_cast<void *>(identityKeyTraverse)},
+      {Py_tp_clear, reinterpret_cast<void *>(identityKeyClear)},
+      {0, nullptr}};
+  static PyType_Spec spec = {"cudaq_pulse._native._IdentityKey",
+                             static_cast<int>(sizeof(IdentityKey)), 0,
+                             kHeldFlags, slots};
+  gIdentityKeyType = reinterpret_cast<PyTypeObject *>(PyType_FromSpec(&spec));
+  if (!gIdentityKeyType ||
+      PyObject_SetAttrString(reinterpret_cast<PyObject *>(gIdentityKeyType),
+                             "__array_ufunc__", Py_None) < 0)
+    throw nb::python_error();
+}
+
+/// An IdentityKey of `target` (identity_key).
+nb::object identityKey(nb::handle target) {
+  Py_hash_t hash = PyObject_Hash(target.ptr());
+  if (hash == -1)
+    throw nb::python_error();
+  nb::object key = nb::steal(PyType_GenericAlloc(gIdentityKeyType, 0));
+  if (!key.is_valid())
+    throw nb::python_error();
+  auto *made = reinterpret_cast<IdentityKey *>(key.ptr());
+  made->hash = hash;
+  made->target = nb::borrow(target).release().ptr();
+  return key;
+}
+
+/// What kernel/_guard.py keeps of a set in a guarded copy, built once at
+/// trace time (kept_set) so that a check reads it as it is: the copy
+/// (held, so that this is of that set alone); its members in the order of
+/// the set it was copied from, and their addresses; those that hold no
+/// zero (a frozenset); those that do (a dict of each to itself); and
+/// IdentityKeys of those, when a set of up to 64 has up to 2. The copy
+/// shares its numbers and immutable members with the set, so an unchanged
+/// set holds the very objects kept.
+struct KeptSet {
+  PyObject_HEAD PyObject *copy;
+  PyObject *plain;
+  PyObject *zeros;
+  Py_ssize_t size;
+  Py_ssize_t holding;
+  Py_ssize_t keyCount;
+  PyObject **order;     // size, held
+  uintptr_t *addresses; // size
+  PyObject **keys;      // keyCount, held
+};
+
+/// The KeptSets of a copy (kept_sets), sorted by the address of the set
+/// each is of, for a binary search.
+struct KeptSets {
+  PyObject_HEAD Py_ssize_t count;
+  uintptr_t *copies; // count
+  PyObject **sets;   // count, held
+};
+
+PyTypeObject *gKeptSetType = nullptr;
+PyTypeObject *gKeptSetsType = nullptr;
+
+int keptSetTraverse(PyObject *self, visitproc visit, void *arg) {
+  auto *kept = reinterpret_cast<KeptSet *>(self);
+  Py_VISIT(Py_TYPE(self));
+  Py_VISIT(kept->copy);
+  Py_VISIT(kept->plain);
+  Py_VISIT(kept->zeros);
+  for (Py_ssize_t i = 0; kept->order && i < kept->size; ++i)
+    Py_VISIT(kept->order[i]);
+  for (Py_ssize_t i = 0; kept->keys && i < kept->keyCount; ++i)
+    Py_VISIT(kept->keys[i]);
+  return 0;
+}
+
+/// Lets go of what a KeptSet holds; a check that still reads it finds an
+/// empty one, of no set (keptOf).
+int keptSetClear(PyObject *self) {
+  auto *kept = reinterpret_cast<KeptSet *>(self);
+  PyObject **order = kept->order, **keys = kept->keys;
+  Py_ssize_t size = kept->size, keyCount = kept->keyCount;
+  kept->order = kept->keys = nullptr;
+  kept->size = kept->keyCount = kept->holding = 0;
+  PyMem_Free(kept->addresses);
+  kept->addresses = nullptr;
+  Py_CLEAR(kept->copy);
+  Py_CLEAR(kept->plain);
+  Py_CLEAR(kept->zeros);
+  for (Py_ssize_t i = 0; order && i < size; ++i)
+    Py_XDECREF(order[i]);
+  for (Py_ssize_t i = 0; keys && i < keyCount; ++i)
+    Py_XDECREF(keys[i]);
+  PyMem_Free(order);
+  PyMem_Free(keys);
+  return 0;
+}
+
+void keptSetDealloc(PyObject *self) {
+  PyTypeObject *type = Py_TYPE(self);
+  PyObject_GC_UnTrack(self);
+  keptSetClear(self);
+  reinterpret_cast<freefunc>(PyType_GetSlot(type, Py_tp_free))(self);
+  Py_DECREF(type);
+}
+
+int keptSetsTraverse(PyObject *self, visitproc visit, void *arg) {
+  auto *kept = reinterpret_cast<KeptSets *>(self);
+  Py_VISIT(Py_TYPE(self));
+  for (Py_ssize_t i = 0; kept->sets && i < kept->count; ++i)
+    Py_VISIT(kept->sets[i]);
+  return 0;
+}
+
+int keptSetsClear(PyObject *self) {
+  auto *kept = reinterpret_cast<KeptSets *>(self);
+  PyObject **sets = kept->sets;
+  Py_ssize_t count = kept->count;
+  kept->sets = nullptr;
+  kept->count = 0;
+  PyMem_Free(kept->copies);
+  kept->copies = nullptr;
+  for (Py_ssize_t i = 0; sets && i < count; ++i)
+    Py_XDECREF(sets[i]);
+  PyMem_Free(sets);
+  return 0;
+}
+
+void keptSetsDealloc(PyObject *self) {
+  PyTypeObject *type = Py_TYPE(self);
+  PyObject_GC_UnTrack(self);
+  keptSetsClear(self);
+  reinterpret_cast<freefunc>(PyType_GetSlot(type, Py_tp_free))(self);
+  Py_DECREF(type);
+}
+
+void makeKeptSetTypes() {
+  static PyType_Slot setSlots[] = {
+      {Py_tp_dealloc, reinterpret_cast<void *>(keptSetDealloc)},
+      {Py_tp_traverse, reinterpret_cast<void *>(keptSetTraverse)},
+      {Py_tp_clear, reinterpret_cast<void *>(keptSetClear)},
+      {0, nullptr}};
+  static PyType_Spec setSpec = {"cudaq_pulse._native._KeptSet",
+                                static_cast<int>(sizeof(KeptSet)), 0,
+                                kHeldFlags, setSlots};
+  static PyType_Slot setsSlots[] = {
+      {Py_tp_dealloc, reinterpret_cast<void *>(keptSetsDealloc)},
+      {Py_tp_traverse, reinterpret_cast<void *>(keptSetsTraverse)},
+      {Py_tp_clear, reinterpret_cast<void *>(keptSetsClear)},
+      {0, nullptr}};
+  static PyType_Spec setsSpec = {"cudaq_pulse._native._KeptSets",
+                                 static_cast<int>(sizeof(KeptSets)), 0,
+                                 kHeldFlags, setsSlots};
+  gKeptSetType = reinterpret_cast<PyTypeObject *>(PyType_FromSpec(&setSpec));
+  gKeptSetsType = reinterpret_cast<PyTypeObject *>(PyType_FromSpec(&setsSpec));
+  if (!gKeptSetType || !gKeptSetsType)
+    throw nb::python_error();
+}
+
+/// A KeptSet of the set or frozenset `copy` (kept_set): `order` a tuple of
+/// its members in the order of the set it was copied from, `plain` a
+/// frozenset of those that hold no zero, `zeros` a dict of each that does
+/// to itself, `keys` a tuple of IdentityKeys of those or ().
+nb::object keptSet(nb::handle copy, nb::handle order, nb::handle plain,
+                   nb::handle zeros, nb::handle keys) {
+  if (!PyAnySet_Check(copy.ptr()) || !PyTuple_Check(order.ptr()) ||
+      !PyFrozenSet_Check(plain.ptr()) || !PyDict_Check(zeros.ptr()) ||
+      !PyTuple_Check(keys.ptr()))
+    throw nb::type_error("kept_set(copy: set, order: tuple, plain: "
+                         "frozenset, zeros: dict, keys: tuple)");
+  Py_ssize_t size = PySet_Size(copy.ptr());
+  if (PyTuple_Size(order.ptr()) != size ||
+      PySet_Size(plain.ptr()) + PyDict_Size(zeros.ptr()) != size)
+    throw nb::value_error("kept_set: order, plain and zeros must hold the "
+                          "members of copy");
+  {
+    // order holds copy's members themselves, each once.
+    std::vector<uintptr_t> held, ordered;
+    nb::object it = nb::steal(PyObject_GetIter(copy.ptr()));
+    if (!it.is_valid())
+      throw nb::python_error();
+    while (PyObject *member = PyIter_Next(it.ptr())) {
+      held.push_back(reinterpret_cast<uintptr_t>(member));
+      Py_DECREF(member);
+    }
+    if (PyErr_Occurred())
+      throw nb::python_error();
+    for (Py_ssize_t i = 0; i < size; ++i)
+      ordered.push_back(
+          reinterpret_cast<uintptr_t>(PyTuple_GetItem(order.ptr(), i)));
+    std::sort(held.begin(), held.end());
+    std::sort(ordered.begin(), ordered.end());
+    if (held != ordered)
+      throw nb::value_error("kept_set: order must hold the members of copy");
+  }
+  Py_ssize_t keyCount = PyTuple_Size(keys.ptr());
+  for (Py_ssize_t i = 0; i < keyCount; ++i)
+    if (Py_TYPE(PyTuple_GetItem(keys.ptr(), i)) != gIdentityKeyType)
+      throw nb::type_error("kept_set: keys must be identity keys");
+  nb::object made = nb::steal(PyType_GenericAlloc(gKeptSetType, 0));
+  if (!made.is_valid())
+    throw nb::python_error();
+  auto *kept = reinterpret_cast<KeptSet *>(made.ptr());
+  kept->copy = nb::borrow(copy).release().ptr();
+  kept->plain = nb::borrow(plain).release().ptr();
+  kept->zeros = nb::borrow(zeros).release().ptr();
+  kept->holding = PyDict_Size(zeros.ptr());
+  kept->order = static_cast<PyObject **>(
+      PyMem_Calloc(static_cast<size_t>(size) + 1, sizeof(PyObject *)));
+  kept->addresses = static_cast<uintptr_t *>(
+      PyMem_Calloc(static_cast<size_t>(size) + 1, sizeof(uintptr_t)));
+  kept->keys = static_cast<PyObject **>(
+      PyMem_Calloc(static_cast<size_t>(keyCount) + 1, sizeof(PyObject *)));
+  if (!kept->order || !kept->addresses || !kept->keys)
+    throw std::bad_alloc();
+  for (Py_ssize_t i = 0; i < size; ++i) {
+    PyObject *member = PyTuple_GetItem(order.ptr(), i);
+    kept->order[i] = nb::borrow(member).release().ptr();
+    kept->addresses[i] = reinterpret_cast<uintptr_t>(member);
+    kept->size = i + 1;
+  }
+  for (Py_ssize_t i = 0; i < keyCount; ++i) {
+    kept->keys[i] = nb::borrow(PyTuple_GetItem(keys.ptr(), i)).release().ptr();
+    kept->keyCount = i + 1;
+  }
+  return made;
+}
+
+/// The KeptSets of `sets`, a sequence of KeptSets (kept_sets).
+nb::object keptSets(nb::handle sets) {
+  nb::object items = nb::steal(PySequence_Tuple(sets.ptr()));
+  if (!items.is_valid())
+    throw nb::python_error();
+  Py_ssize_t count = PyTuple_Size(items.ptr());
+  std::vector<std::pair<uintptr_t, PyObject *>> sorted;
+  for (Py_ssize_t i = 0; i < count; ++i) {
+    PyObject *item = PyTuple_GetItem(items.ptr(), i);
+    if (Py_TYPE(item) != gKeptSetType)
+      throw nb::type_error("kept_sets: sets must be kept sets");
+    sorted.emplace_back(
+        reinterpret_cast<uintptr_t>(reinterpret_cast<KeptSet *>(item)->copy),
+        item);
+  }
+  std::sort(sorted.begin(), sorted.end(),
+            [](const auto &x, const auto &y) { return x.first < y.first; });
+  nb::object made = nb::steal(PyType_GenericAlloc(gKeptSetsType, 0));
+  if (!made.is_valid())
+    throw nb::python_error();
+  auto *kept = reinterpret_cast<KeptSets *>(made.ptr());
+  kept->copies = static_cast<uintptr_t *>(
+      PyMem_Calloc(static_cast<size_t>(count) + 1, sizeof(uintptr_t)));
+  kept->sets = static_cast<PyObject **>(
+      PyMem_Calloc(static_cast<size_t>(count) + 1, sizeof(PyObject *)));
+  if (!kept->copies || !kept->sets)
+    throw std::bad_alloc();
+  for (Py_ssize_t i = 0; i < count; ++i) {
+    kept->copies[i] = sorted[i].first;
+    kept->sets[i] = nb::borrow(sorted[i].second).release().ptr();
+    kept->count = i + 1;
+  }
+  return made;
+}
+
+/// The copy a kernel guard keeps of a container (guard_copy), made in one
+/// pass as copy.deepcopy makes it: one copy of an object held twice, a
+/// cycle kept. Lists, dicts, sets, OrderedDicts and tuples and frozensets
+/// that hold them are copied here; numbers, strings, bytes, None, ranges
+/// and tuples, frozensets and plain tuple subclasses (namedtuples) of them
+/// are the very objects of the container, which cannot change, as are
+/// NumPy scalars, enums, functions and classes. Any other object is
+/// rebuilt here from its type's copyreg entry or its __reduce_ex__(4), as
+/// copy.deepcopy rebuilds it, or, when its type has its own __deepcopy__,
+/// copied by that under the same memo (kernel/_guard.py's _leaf_kind
+/// tells which). Every original and every copy is held until the copy is
+/// done, so no address noted on the way is freed or reused.
+/// On the way it notes whether a zero is held where _zeros would see it,
+/// and whether one is where _zeros calls it not reached (a set's member, a
+/// dict's key, or in an OrderedDict or a container subclass that
+/// _same_objects does not walk). A container changed while it is copied
+/// is left to the caller (`failed`).
+struct GuardCopier {
+  /// How an object of a type other than the exact builtins is taken.
+  enum Leaf : int {
+    kKeep = 1,              // a NumPy float: kept; noted (a key: its zero)
+    kKeepIfZero = 2,        // a NumPy integer or bool, a Decimal: a zero noted
+    kCopy = 3,              // copy.deepcopy; never noted
+    kCopyCheck = 4,         // copy.deepcopy; noted by _leaf_zeros
+    kCopyNumber = 5,        // a float or complex subclass: a zero noted
+    kCopyArray = 6,         // an array: one of one item noted by _leaf_zeros
+    kOrdered = 7,           // an OrderedDict: copied in its order
+    kKeepCheck = 8,         // a NumPy complex number: noted by _leaf_zeros
+    kKeepNever = 9,         // an enum, a function, a class: kept
+    kRebuild = 10,          // a list, tuple or dict subclass that is walked
+    kRebuildUnreached = 11, // another container subclass
+    kRebuildSilent = 12,    // any other object: nothing in it noted
+    kDirect = 16,           // (with a copy) its type's own __deepcopy__
+  };
+  static constexpr int kDepth = 64;     // deeper: copy.deepcopy
+  static constexpr int kKeptDepth = 32; // as _keep_sets
+
+  PyObject *plainCheck; // _plain_tuple, asked once a call per tuple subclass
+  PyObject *hooks;      // (_leaf_kind, deepcopy, _leaf_zeros, _keep_sets,
+                        //  copyreg.dispatch_table)
+  std::vector<std::pair<PyTypeObject *, bool>> plainTypes;
+  std::vector<std::pair<PyTypeObject *, int>> leafKinds;
+  std::unordered_map<PyObject *, PyObject *> memo; // copies, held by the copy
+  std::vector<nb::object> held; // what was copied and its copies, until done
+  nb::object deepMemo;          // copy.deepcopy's memo, from the first use
+  // The members of each set or frozenset made, in the order of the one it
+  // was copied from.
+  std::unordered_map<PyObject *, std::vector<PyObject *>> orders;
+  // What each container copy.deepcopy made was copied from (_keep_sets).
+  std::unordered_map<PyObject *, PyObject *> leafOf;
+  // Sets and frozensets made smaller than the ones they were copied from
+  // (members whose copies are equal), which _keep_sets keeps nothing of.
+  std::unordered_set<PyObject *> unkept;
+  int silent = 0; // > 0: in an object whose contents _zeros does not see
+  bool zero = false;
+  bool unreached = false;
+  bool sawSet = false;
+  bool failed = false;
+  bool leafFailed = false; // copying an object raised: so would deepcopy
+
+  struct Silent {
+    GuardCopier &copier;
+    bool on;
+    Silent(GuardCopier &c, bool on) : copier(c), on(on) { copier.silent += on; }
+    ~Silent() { copier.silent -= on; }
+  };
+
+  bool plain(PyTypeObject *type) {
+    for (auto &[known, isPlain] : plainTypes)
+      if (known == type)
+        return isPlain;
+    PyObject *answer = PyObject_CallFunctionObjArgs(
+        plainCheck, reinterpret_cast<PyObject *>(type), nullptr);
+    int isPlain = answer ? PyObject_IsTrue(answer) : -1;
+    Py_XDECREF(answer);
+    if (isPlain < 0) {
+      PyErr_Clear();
+      isPlain = 0;
+    }
+    plainTypes.emplace_back(type, isPlain == 1);
+    return isPlain == 1;
+  }
+
+  /// How an object of `type` is taken (Leaf), or 0 with no hooks, -1 on
+  /// error.
+  int leafKind(PyTypeObject *type) {
+    if (!hooks)
+      return 0;
+    for (auto &[known, kind] : leafKinds)
+      if (known == type)
+        return kind;
+    PyObject *answer = PyObject_CallFunctionObjArgs(
+        PyTuple_GetItem(hooks, 0), reinterpret_cast<PyObject *>(type), nullptr);
+    if (!answer)
+      return -1;
+    long kind = PyLong_AsLong(answer);
+    Py_DECREF(answer);
+    if (kind == -1 && PyErr_Occurred())
+      return -1;
+    leafKinds.emplace_back(type, static_cast<int>(kind));
+    return static_cast<int>(kind);
+  }
+
+  /// _leaf_zeros(o, member): 0 no zero, 1 a zero reached, 2 one not.
+  int leafZeros(PyObject *o, bool member) {
+    if (silent)
+      return 0;
+    PyObject *answer = PyObject_CallFunctionObjArgs(
+        PyTuple_GetItem(hooks, 2), o, member ? Py_True : Py_False, nullptr);
+    long noted = answer ? PyLong_AsLong(answer) : -1;
+    Py_XDECREF(answer);
+    if (noted < 0) {
+      PyErr_Clear();
+      return 2; // (the slower comparison tells)
+    }
+    return static_cast<int>(noted);
+  }
+
+  void note(int noted, bool member) {
+    if (noted && !silent) {
+      zero = true;
+      unreached = unreached || member || noted == 2;
+    }
+  }
+
+  /// 1 if `o` is an exact number zero, 0 if another exact immutable
+  /// scalar, -1 if neither.
+  static int scalarZero(PyObject *o) {
+    PyTypeObject *type = Py_TYPE(o);
+    if (type == &PyFloat_Type)
+      return PyFloat_AsDouble(o) == 0.0;
+    if (type == &PyLong_Type || type == &PyBool_Type)
+      return PyObject_IsTrue(o) == 0;
+    if (type == &PyComplex_Type)
+      return PyComplex_RealAsDouble(o) == 0.0 ||
+             PyComplex_ImagAsDouble(o) == 0.0;
+    if (type == &PyUnicode_Type || type == &PyBytes_Type || o == Py_None ||
+        type == &PyRange_Type)
+      return 0;
+    return -1;
+  }
+
+  /// Whether the immutable `o` holds a zero (1) or not (0), or -1 when it
+  /// is not of exact immutables only; `member`: `o` is (in) a set's member
+  /// or a dict's key.
+  int fixedZero(PyObject *o, int depth, bool member) {
+    int scalar = scalarZero(o);
+    if (scalar >= 0) {
+      note(scalar, member);
+      return scalar;
+    }
+    if (depth > kDepth)
+      return -1;
+    PyTypeObject *type = Py_TYPE(o);
+    if (type == &PyTuple_Type || (PyTuple_Check(o) && plain(type))) {
+      int any = 0;
+      Py_ssize_t size = PyTuple_Size(o);
+      for (Py_ssize_t i = 0; i < size; ++i) {
+        int held = fixedZero(PyTuple_GetItem(o, i), depth + 1, member);
+        if (held < 0)
+          return -1;
+        any |= held;
+      }
+      return any;
+    }
+    if (type == &PyFrozenSet_Type) {
+      sawSet = true;
+      nb::object it = nb::steal(PyObject_GetIter(o));
+      if (!it.is_valid())
+        return -1;
+      int any = 0;
+      while (PyObject *item = PyIter_Next(it.ptr())) {
+        int held = fixedZero(item, depth + 1, true);
+        Py_DECREF(item);
+        if (held < 0)
+          return -1;
+        any |= held;
+      }
+      return PyErr_Occurred() ? -1 : any;
+    }
+    return -1;
+  }
+
+  PyObject *fail() {
+    failed = true;
+    return nullptr;
+  }
+
+  /// The copy of `v` made already (a new reference), or null.
+  PyObject *copied(PyObject *v) {
+    auto found = memo.find(v);
+    if (found != memo.end())
+      return Py_NewRef(found->second);
+    if (deepMemo.is_valid()) {
+      nb::object id = nb::steal(PyLong_FromVoidPtr(v));
+      PyObject *made =
+          id.is_valid() ? PyDict_GetItem(deepMemo.ptr(), id.ptr()) : nullptr;
+      if (made)
+        return Py_NewRef(made);
+    }
+    return nullptr;
+  }
+
+  /// Notes `copy` as the copy of `v`: both are held until done, so no
+  /// address the memo, `orders` or `leafOf` keeps is freed or reused.
+  bool remember(PyObject *v, PyObject *copy) {
+    memo.emplace(v, copy);
+    held.push_back(nb::borrow(v));
+    held.push_back(nb::borrow(copy));
+    if (!deepMemo.is_valid())
+      return true;
+    nb::object id = nb::steal(PyLong_FromVoidPtr(v));
+    return id.is_valid() && PyDict_SetItem(deepMemo.ptr(), id.ptr(), copy) == 0;
+  }
+
+  /// copy.deepcopy's memo, with the copies made so far.
+  bool memoMade() {
+    if (deepMemo.is_valid())
+      return true;
+    deepMemo = nb::steal(PyDict_New());
+    if (!deepMemo.is_valid())
+      return false;
+    for (auto &[from, made] : memo) {
+      nb::object id = nb::steal(PyLong_FromVoidPtr(from));
+      if (!id.is_valid() || PyDict_SetItem(deepMemo.ptr(), id.ptr(), made) < 0)
+        return false;
+    }
+    return true;
+  }
+
+  /// copy.deepcopy(v, deepMemo) of a `v` whose type has its own
+  /// __deepcopy__, as copy.deepcopy makes it, without its dispatch: the
+  /// memo asked, the method called, the copy noted and `v` kept alive.
+  PyObject *deepcopied(PyObject *v) {
+    nb::object id = nb::steal(PyLong_FromVoidPtr(v));
+    if (!id.is_valid())
+      return nullptr;
+    if (PyObject *found = PyDict_GetItem(deepMemo.ptr(), id.ptr()))
+      return Py_NewRef(found);
+    PyObject *made =
+        PyObject_CallMethod(v, "__deepcopy__", "(O)", deepMemo.ptr());
+    if (!made || made == v)
+      return made;
+    nb::object result = nb::steal(made);
+    nb::object memoId = nb::steal(PyLong_FromVoidPtr(deepMemo.ptr()));
+    if (!memoId.is_valid() ||
+        PyDict_SetItem(deepMemo.ptr(), id.ptr(), made) < 0)
+      return nullptr;
+    PyObject *alive = PyDict_GetItem(deepMemo.ptr(), memoId.ptr());
+    nb::object list;
+    if (!alive) {
+      list = nb::steal(PyList_New(0));
+      if (!list.is_valid() ||
+          PyDict_SetItem(deepMemo.ptr(), memoId.ptr(), list.ptr()) < 0)
+        return nullptr;
+      alive = list.ptr();
+    }
+    if (PyList_Append(alive, v) < 0)
+      return nullptr;
+    return result.release().ptr();
+  }
+
+  /// The object `v` of kind `kind` (a new reference), or null: kept,
+  /// rebuilt, or copied by copy.deepcopy under the memo of the copies
+  /// made so far.
+  PyObject *leaf(PyObject *v, int kind, int depth, bool member) {
+    if (kind <= 0)
+      return kind < 0 ? nullptr : fail();
+    bool direct = kind & kDirect;
+    kind &= ~kDirect;
+    if (kind == kOrdered)
+      kind = kCopyCheck; // (a key, or one with attributes of its own)
+    if (kind == kKeepNever)
+      return Py_NewRef(v);
+    if (kind == kKeep || kind == kKeepIfZero || kind == kKeepCheck) {
+      int noted = 0;
+      if (kind == kKeepCheck) {
+        noted = leafZeros(v, member);
+      } else if (kind == kKeepIfZero || member) {
+        int isZero = PyObject_Not(v);
+        if (isZero < 0)
+          return nullptr;
+        noted = isZero ? 2 : 0;
+      } else {
+        noted = 2;
+      }
+      note(noted, member);
+      return Py_NewRef(v);
+    }
+    if (kind >= kRebuild && kind <= kRebuildSilent)
+      return rebuild(v, kind, depth, member);
+    if (!memoMade())
+      return nullptr;
+    PyObject *made =
+        direct ? deepcopied(v)
+               : PyObject_CallFunctionObjArgs(PyTuple_GetItem(hooks, 1), v,
+                                              deepMemo.ptr(), nullptr);
+    if (!made) {
+      leafFailed = true;
+      return nullptr;
+    }
+    int noted = 0;
+    if (kind == kCopyNumber) {
+      if (PyFloat_Check(made))
+        noted = PyFloat_AsDouble(made) == 0.0 ? 2 : 0;
+      else if (PyComplex_Check(made))
+        noted = PyComplex_RealAsDouble(made) == 0.0 ||
+                        PyComplex_ImagAsDouble(made) == 0.0
+                    ? 2
+                    : 0;
+    } else if (kind == kCopyArray) {
+      // Of one item only when its length (that of its first axis) is 1,
+      // or it has none (no axis).
+      Py_ssize_t length = PyObject_Size(made);
+      if (length < 0)
+        PyErr_Clear();
+      if (length == 1 || length < 0) {
+        nb::object size = nb::steal(PyObject_GetAttrString(made, "size"));
+        if (!size.is_valid())
+          PyErr_Clear();
+        if (!size.is_valid() || PyLong_AsLong(size.ptr()) == 1)
+          noted = leafZeros(made, member);
+        if (PyErr_Occurred())
+          PyErr_Clear();
+      }
+    } else if (kind == kCopyCheck) {
+      noted = leafZeros(made, member);
+      if (PyList_Check(made) || PyTuple_Check(made) || PyDict_Check(made) ||
+          PyAnySet_Check(made)) {
+        held.push_back(nb::borrow(v));
+        held.push_back(nb::borrow(made));
+        leafOf[made] = v;
+      }
+    }
+    note(noted, member);
+    return made;
+  }
+
+  /// `v` rebuilt from its __reduce_ex__(4) as copy.deepcopy's _reconstruct
+  /// rebuilds it, its parts copied here (a new reference), or null. What
+  /// a container subclass holds is noted (not reached when `kind` is
+  /// kRebuildUnreached, or it is a key), what any other object holds not.
+  PyObject *rebuild(PyObject *v, int kind, int depth, bool member) {
+    if (PyObject *made = copied(v))
+      return made;
+    if (PyErr_Occurred())
+      return nullptr;
+    // copyreg's entry for its type first, as copy.deepcopy asks.
+    PyObject *table = PyTuple_GetItem(hooks, 4);
+    PyObject *type = reinterpret_cast<PyObject *>(Py_TYPE(v));
+    nb::object reductor;
+    // (PyDict_GetItemRef is in the limited API from 3.13 only.)
+#if PY_VERSION_HEX >= 0x030D0000 &&                                            \
+    (!defined(Py_LIMITED_API) || Py_LIMITED_API >= 0x030D0000)
+    PyObject *found = nullptr;
+    if (PyDict_GetItemRef(table, type, &found) < 0)
+      return nullptr;
+    reductor = nb::steal(found);
+#else
+    reductor = nb::borrow(PyDict_GetItem(table, type));
+#endif
+    nb::object reduced =
+        nb::steal(reductor.is_valid()
+                      ? PyObject_CallFunctionObjArgs(reductor.ptr(), v, nullptr)
+                      : PyObject_CallMethod(v, "__reduce_ex__", "i", 4));
+    if (!reduced.is_valid()) {
+      leafFailed = true;
+      return nullptr;
+    }
+    PyObject *rv = reduced.ptr();
+    if (PyUnicode_Check(rv))
+      return Py_NewRef(v);
+    Py_ssize_t parts = PyTuple_Check(rv) ? PyTuple_Size(rv) : 0;
+    if (parts < 2 || parts > 5)
+      return leaf(v, kCopyCheck, depth, member); // (as deepcopy takes it)
+    auto part = [&](Py_ssize_t i) {
+      return i < parts ? PyTuple_GetItem(rv, i) : Py_None;
+    };
+    bool before = zero;
+    zero = false;
+    Silent quiet(*this, kind == kRebuildSilent);
+    // y = func(*args), each argument copied.
+    nb::object args = nb::steal(PySequence_Tuple(part(1)));
+    if (!args.is_valid()) {
+      leafFailed = true;
+      return nullptr;
+    }
+    Py_ssize_t count = PyTuple_Size(args.ptr());
+    nb::object copiedArgs = nb::steal(PyTuple_New(count));
+    if (!copiedArgs.is_valid())
+      return nullptr;
+    for (Py_ssize_t i = 0; i < count; ++i) {
+      PyObject *made = copyOf(PyTuple_GetItem(args.ptr(), i), depth + 1);
+      if (!made)
+        return nullptr;
+      PyTuple_SetItem(copiedArgs.ptr(), i, made);
+    }
+    nb::object y = nb::steal(PyObject_CallObject(part(0), copiedArgs.ptr()));
+    if (!y.is_valid()) {
+      leafFailed = true;
+      return nullptr;
+    }
+    if (!remember(v, y.ptr()))
+      return nullptr;
+    if (part(2) != Py_None && !setState(y.ptr(), part(2), depth))
+      return nullptr;
+    if (part(3) != Py_None) {
+      nb::object it = nb::steal(PyObject_GetIter(part(3)));
+      if (!it.is_valid()) {
+        leafFailed = true;
+        return nullptr;
+      }
+      while (PyObject *item = PyIter_Next(it.ptr())) {
+        nb::object held = nb::steal(item);
+        nb::object made = nb::steal(copyOf(item, depth + 1));
+        if (!made.is_valid())
+          return nullptr;
+        nb::object done = nb::steal(
+            PyObject_CallMethod(y.ptr(), "append", "(O)", made.ptr()));
+        if (!done.is_valid()) {
+          leafFailed = true;
+          return nullptr;
+        }
+      }
+      if (PyErr_Occurred()) {
+        leafFailed = true;
+        return nullptr;
+      }
+    }
+    if (part(4) != Py_None) {
+      nb::object it = nb::steal(PyObject_GetIter(part(4)));
+      if (!it.is_valid()) {
+        leafFailed = true;
+        return nullptr;
+      }
+      while (PyObject *item = PyIter_Next(it.ptr())) {
+        nb::object pair = nb::steal(PySequence_Tuple(item));
+        Py_DECREF(item);
+        if (!pair.is_valid() || PyTuple_Size(pair.ptr()) != 2) {
+          if (!PyErr_Occurred())
+            PyErr_SetString(PyExc_ValueError, "a dict item is not a pair");
+          leafFailed = true;
+          return nullptr;
+        }
+        nb::object key =
+            nb::steal(this->member(PyTuple_GetItem(pair.ptr(), 0), depth + 1));
+        if (!key.is_valid())
+          return nullptr;
+        nb::object made =
+            nb::steal(copyOf(PyTuple_GetItem(pair.ptr(), 1), depth + 1));
+        if (!made.is_valid())
+          return nullptr;
+        if (PyObject_SetItem(y.ptr(), key.ptr(), made.ptr()) < 0) {
+          leafFailed = true;
+          return nullptr;
+        }
+      }
+      if (PyErr_Occurred()) {
+        leafFailed = true;
+        return nullptr;
+      }
+    }
+    if (zero && (member || kind == kRebuildUnreached))
+      unreached = true;
+    zero = zero || before;
+    return y.release().ptr();
+  }
+
+  /// _reconstruct's state: copied, then set by __setstate__, or into the
+  /// __dict__ and the slots of `y`.
+  bool setState(PyObject *y, PyObject *state, int depth) {
+    Silent quiet(*this, true);
+    nb::object made = nb::steal(copyOf(state, depth + 1));
+    if (!made.is_valid())
+      return false;
+    int has = PyObject_HasAttrString(y, "__setstate__");
+    if (has) {
+      nb::object done =
+          nb::steal(PyObject_CallMethod(y, "__setstate__", "(O)", made.ptr()));
+      if (!done.is_valid())
+        leafFailed = true;
+      return done.is_valid();
+    }
+    PyObject *values = made.ptr(), *slots = Py_None;
+    if (PyTuple_Check(values) && PyTuple_Size(values) == 2) {
+      slots = PyTuple_GetItem(made.ptr(), 1);
+      values = PyTuple_GetItem(made.ptr(), 0);
+    }
+    if (values != Py_None) {
+      nb::object attributes = nb::steal(PyObject_GetAttrString(y, "__dict__"));
+      nb::object done = nb::steal(
+          attributes.is_valid()
+              ? PyObject_CallMethod(attributes.ptr(), "update", "(O)", values)
+              : nullptr);
+      if (!done.is_valid()) {
+        leafFailed = true;
+        return false;
+      }
+    }
+    if (slots != Py_None) {
+      nb::object items =
+          nb::steal(PyObject_CallMethod(slots, "items", nullptr));
+      nb::object it =
+          nb::steal(items.is_valid() ? PyObject_GetIter(items.ptr()) : nullptr);
+      if (!it.is_valid()) {
+        leafFailed = true;
+        return false;
+      }
+      while (PyObject *item = PyIter_Next(it.ptr())) {
+        nb::object pair = nb::steal(item);
+        if (!PyTuple_Check(item) || PyTuple_Size(item) != 2 ||
+            PyObject_SetAttr(y, PyTuple_GetItem(item, 0),
+                             PyTuple_GetItem(item, 1)) < 0) {
+          if (!PyErr_Occurred())
+            PyErr_SetString(PyExc_ValueError, "a slot item is not a pair");
+          leafFailed = true;
+          return false;
+        }
+      }
+      if (PyErr_Occurred()) {
+        leafFailed = true;
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// The copy of a dict's key or a set's member (a new reference), or
+  /// null.
+  PyObject *member(PyObject *v, int depth) {
+    int fixed = fixedZero(v, depth, true);
+    if (fixed >= 0)
+      return Py_NewRef(v);
+    if (PyErr_Occurred())
+      return nullptr;
+    PyTypeObject *type = Py_TYPE(v);
+    if (depth > kDepth)
+      return leaf(v, hooks ? int(kCopyCheck) : 0, depth, true);
+    if (type == &PyTuple_Type)
+      return copyTuple(v, depth, true);
+    if (type == &PyFrozenSet_Type)
+      return copyFrozen(v, depth);
+    return leaf(v, leafKind(type), depth, true);
+  }
+
+  /// The copy of `v` (a new reference), or null.
+  PyObject *copyOf(PyObject *v, int depth) {
+    int scalar = scalarZero(v);
+    if (scalar >= 0) {
+      note(scalar, false);
+      return Py_NewRef(v);
+    }
+    PyTypeObject *type = Py_TYPE(v);
+    if (depth > kDepth)
+      return leaf(v, hooks ? int(kCopyCheck) : 0, depth, false);
+    if (type == &PyList_Type || type == &PyDict_Type || type == &PySet_Type) {
+      if (PyObject *made = copied(v))
+        return made;
+      if (PyErr_Occurred())
+        return nullptr;
+    }
+    if (type == &PyList_Type)
+      return copyList(v, depth);
+    if (type == &PyDict_Type)
+      return copyDict(v, depth);
+    if (type == &PySet_Type)
+      return copySet(v, depth);
+    if (type == &PyTuple_Type || type == &PyFrozenSet_Type ||
+        (PyTuple_Check(v) && plain(type))) {
+      if (fixedZero(v, depth, false) >= 0)
+        return Py_NewRef(v);
+      if (PyErr_Occurred())
+        PyErr_Clear();
+      if (type == &PyTuple_Type)
+        return copyTuple(v, depth, false);
+      if (type == &PyFrozenSet_Type)
+        return copyFrozen(v, depth);
+    }
+    int kind = leafKind(type);
+    if (kind == kOrdered) {
+      if (PyObject *made = copied(v))
+        return made;
+      if (PyErr_Occurred())
+        return nullptr;
+      return copyOrdered(v, depth);
+    }
+    return leaf(v, kind, depth, false);
+  }
+
+  /// A tuple that holds what is not immutable: copied, or itself when
+  /// nothing in it was (as copy.deepcopy's); `member`: a key or a member.
+  PyObject *copyTuple(PyObject *v, int depth, bool isMember) {
+    if (PyObject *made = copied(v))
+      return made;
+    if (PyErr_Occurred())
+      return nullptr;
+    Py_ssize_t size = PyTuple_Size(v);
+    nb::object out = nb::steal(PyTuple_New(size));
+    if (!out.is_valid())
+      return nullptr;
+    bool same = true;
+    for (Py_ssize_t i = 0; i < size; ++i) {
+      PyObject *item = PyTuple_GetItem(v, i);
+      PyObject *made =
+          isMember ? member(item, depth + 1) : copyOf(item, depth + 1);
+      if (!made)
+        return nullptr;
+      same = same && made == item;
+      PyTuple_SetItem(out.ptr(), i, made);
+    }
+    if (same)
+      return Py_NewRef(v);
+    // (A cycle through the tuple made it already.)
+    if (PyObject *made = copied(v))
+      return made;
+    if (PyErr_Occurred() || !remember(v, out.ptr()))
+      return nullptr;
+    return out.release().ptr();
+  }
+
+  /// A frozenset that holds what is not immutable: one of its members'
+  /// copies, or itself when none was a copy.
+  PyObject *copyFrozen(PyObject *v, int depth) {
+    sawSet = true;
+    if (PyObject *made = copied(v))
+      return made;
+    if (PyErr_Occurred())
+      return nullptr;
+    nb::list members;
+    bool same = true;
+    nb::object it = nb::steal(PyObject_GetIter(v));
+    if (!it.is_valid())
+      return nullptr;
+    while (PyObject *item = PyIter_Next(it.ptr())) {
+      nb::object held = nb::steal(item);
+      nb::object made = nb::steal(member(item, depth + 1));
+      if (!made.is_valid())
+        return nullptr;
+      same = same && made.ptr() == item;
+      members.append(made);
+    }
+    if (PyErr_Occurred())
+      return nullptr;
+    if (same)
+      return Py_NewRef(v);
+    nb::object out = nb::steal(PyFrozenSet_New(members.ptr()));
+    if (!out.is_valid() || !remember(v, out.ptr()))
+      return nullptr;
+    if (PySet_Size(out.ptr()) != PyList_Size(members.ptr())) {
+      unkept.insert(out.ptr()); // (copies that are equal: as _keep_sets)
+    } else {
+      std::vector<PyObject *> &order = orders[out.ptr()];
+      for (nb::handle made : members)
+        order.push_back(made.ptr()); // (members of the copy)
+    }
+    return out.release().ptr();
+  }
+
+  PyObject *copyList(PyObject *v, int depth) {
+    nb::ft_object_guard guard(v);
+    Py_ssize_t size = PyList_Size(v);
+    // Empty, then appended to, as copy.deepcopy's: what reaches it through
+    // a cycle meanwhile sees the items copied so far.
+    nb::object out = nb::steal(PyList_New(0));
+    if (!out.is_valid() || !remember(v, out.ptr()))
+      return nullptr;
+    for (Py_ssize_t i = 0; i < size; ++i) {
+      if (PyList_Size(v) != size)
+        return fail();
+#ifdef Py_GIL_DISABLED
+      nb::object item = nb::steal(PyList_GetItemRef(v, i));
+#else
+      nb::object item = nb::borrow(PyList_GetItem(v, i));
+#endif
+      if (!item.is_valid())
+        return nullptr;
+      nb::object made = nb::steal(copyOf(item.ptr(), depth + 1));
+      if (!made.is_valid() || PyList_Append(out.ptr(), made.ptr()) < 0)
+        return nullptr;
+    }
+    return PyList_Size(v) == size ? out.release().ptr() : fail();
+  }
+
+  PyObject *copyDict(PyObject *v, int depth) {
+    nb::ft_object_guard guard(v);
+    nb::object out = nb::steal(PyDict_New());
+    if (!out.is_valid() || !remember(v, out.ptr()))
+      return nullptr;
+    Py_ssize_t size = PyDict_Size(v), at = 0;
+    PyObject *k, *item;
+    while (PyDict_Next(v, &at, &k, &item)) {
+      nb::object key = nb::borrow(k), value = nb::borrow(item);
+      nb::object keyCopy = nb::steal(member(key.ptr(), depth + 1));
+      if (!keyCopy.is_valid())
+        return nullptr;
+      nb::object made = nb::steal(copyOf(value.ptr(), depth + 1));
+      if (!made.is_valid())
+        return nullptr;
+      if (PyDict_Size(v) != size)
+        return fail();
+      if (PyDict_SetItem(out.ptr(), keyCopy.ptr(), made.ptr()) < 0)
+        return nullptr;
+    }
+    return PyDict_Size(out.ptr()) == size ? out.release().ptr() : fail();
+  }
+
+  /// An OrderedDict with no attributes of its own, copied in its order;
+  /// a zero in it is not reached (_walked declines its own comparisons).
+  PyObject *copyOrdered(PyObject *v, int depth) {
+    nb::object attributes = nb::steal(PyObject_GetAttrString(v, "__dict__"));
+    if (!attributes.is_valid())
+      PyErr_Clear();
+    else if (!PyDict_Check(attributes.ptr()) || PyDict_Size(attributes.ptr()))
+      return rebuild(v, kRebuildUnreached, depth, false);
+    nb::object out = nb::steal(PyObject_CallFunctionObjArgs(
+        reinterpret_cast<PyObject *>(Py_TYPE(v)), nullptr));
+    if (!out.is_valid() || !remember(v, out.ptr()))
+      return nullptr;
+    nb::object items = nb::steal(PyObject_CallMethod(v, "items", nullptr));
+    nb::object it =
+        nb::steal(items.is_valid() ? PyObject_GetIter(items.ptr()) : nullptr);
+    if (!it.is_valid())
+      return nullptr;
+    bool before = zero;
+    zero = false;
+    while (PyObject *pair = PyIter_Next(it.ptr())) {
+      nb::object held = nb::steal(pair);
+      if (!PyTuple_Check(pair) || PyTuple_Size(pair) != 2)
+        return fail();
+      nb::object key = nb::steal(member(PyTuple_GetItem(pair, 0), depth + 1));
+      if (!key.is_valid())
+        return nullptr;
+      nb::object made = nb::steal(copyOf(PyTuple_GetItem(pair, 1), depth + 1));
+      if (!made.is_valid() ||
+          PyObject_SetItem(out.ptr(), key.ptr(), made.ptr()) < 0)
+        return nullptr;
+    }
+    if (PyErr_Occurred())
+      return nullptr;
+    unreached = unreached || zero;
+    zero = zero || before;
+    return PyObject_Size(out.ptr()) == PyObject_Size(v) ? out.release().ptr()
+                                                        : fail();
+  }
+
+  PyObject *copySet(PyObject *v, int depth) {
+    sawSet = true;
+    nb::ft_object_guard guard(v);
+    nb::object out = nb::steal(PySet_New(nullptr));
+    if (!out.is_valid() || !remember(v, out.ptr()))
+      return nullptr;
+    std::vector<PyObject *> &order = orders[out.ptr()];
+    Py_ssize_t seen = 0;
+    nb::object it = nb::steal(PyObject_GetIter(v));
+    if (!it.is_valid())
+      return nullptr;
+    while (PyObject *item = PyIter_Next(it.ptr())) {
+      nb::object held = nb::steal(item);
+      nb::object made = nb::steal(member(item, depth + 1));
+      if (!made.is_valid())
+        return nullptr;
+      Py_ssize_t had = PySet_Size(out.ptr());
+      if (PySet_Add(out.ptr(), made.ptr()) < 0)
+        return nullptr;
+      ++seen;
+      if (PySet_Size(out.ptr()) == had)
+        unkept.insert(out.ptr()); // (copies that are equal: as _keep_sets)
+      else
+        order.push_back(made.ptr()); // (a member of the copy)
+    }
+    if (PyErr_Occurred())
+      return nullptr;
+    return seen == PySet_Size(v) ? out.release().ptr() : fail();
+  }
+
+  /// Whether the member `m` of a set holds a zero (_holds_zero).
+  bool memberZero(PyObject *m) {
+    int fixed = fixedZero(m, 0, true);
+    if (fixed >= 0)
+      return fixed;
+    PyErr_Clear();
+    return hooks && leafZeros(m, true) != 0;
+  }
+
+  /// What kernel/_guard.py's _keep_sets keeps of each set that the copy
+  /// `copy` reaches, into `kept` ({id of the set's copy: (keys, kept
+  /// set)}). It walks the copy only, which nothing else holds (or which
+  /// cannot change): a set's members in the order of the set it was
+  /// copied from, as they were copied; what copy.deepcopy copied, by
+  /// _keep_sets.
+  void keepSets(PyObject *copy, int depth, nb::dict &kept) {
+    if (depth > kKeptDepth)
+      return;
+    auto walk = [&](PyObject *item) {
+      if (PyList_Check(item) || PyTuple_Check(item) || PyDict_Check(item) ||
+          PyAnySet_Check(item))
+        keepSets(item, depth + 1, kept);
+    };
+    if (unkept.count(copy))
+      return;
+    auto from = leafOf.find(copy);
+    if (from != leafOf.end()) {
+      nb::object depthNumber = nb::steal(PyLong_FromLong(depth));
+      PyObject *done = PyObject_CallFunctionObjArgs(
+          PyTuple_GetItem(hooks, 3), from->second, copy, kept.ptr(),
+          depthNumber.ptr(), nullptr);
+      if (!done)
+        PyErr_Clear(); // (a set left out is walked in step, or slower)
+      Py_XDECREF(done);
+      return;
+    }
+    PyTypeObject *kind = Py_TYPE(copy);
+    if (kind == &PySet_Type || kind == &PyFrozenSet_Type) {
+      nb::list order;
+      auto found = orders.find(copy);
+      if (found != orders.end()) {
+        for (PyObject *member : found->second)
+          order.append(nb::handle(member));
+      } else if (kind == &PyFrozenSet_Type) {
+        for (nb::handle member : nb::handle(copy))
+          order.append(member);
+      } else {
+        return;
+      }
+      nb::list plainMembers;
+      nb::dict zeros;
+      for (nb::handle member : nb::handle(copy)) { // (its own, or immutable)
+        if (memberZero(member.ptr()))
+          zeros[member] = member;
+        else
+          plainMembers.append(member);
+      }
+      Py_ssize_t size = PySet_Size(copy);
+      nb::list keyList;
+      if (size <= 64 && nb::len(zeros) <= 2)
+        for (auto [member, _] : zeros)
+          keyList.append(identityKey(member));
+      nb::object keys = nb::steal(PyList_AsTuple(keyList.ptr()));
+      nb::object orderTuple = nb::steal(PyList_AsTuple(order.ptr()));
+      nb::object plainSet = nb::steal(PyFrozenSet_New(plainMembers.ptr()));
+      if (!keys.is_valid() || !orderTuple.is_valid() || !plainSet.is_valid())
+        throw nb::python_error();
+      nb::object made =
+          keptSet(nb::handle(copy), orderTuple, plainSet, zeros, keys);
+      kept[nb::steal(PyLong_FromVoidPtr(copy))] = nb::make_tuple(keys, made);
+      for (nb::handle member : orderTuple)
+        walk(member.ptr());
+    } else if (PyDict_Check(copy)) {
+      Py_ssize_t at = 0;
+      PyObject *key, *item;
+      while (PyDict_Next(copy, &at, &key, &item))
+        walk(item);
+    } else if (PyList_Check(copy)) {
+      for (Py_ssize_t i = 0; i < PyList_Size(copy); ++i)
+        walk(PyList_GetItem(copy, i));
+    } else if (PyTuple_Check(copy)) {
+      for (Py_ssize_t i = 0; i < PyTuple_Size(copy); ++i)
+        walk(PyTuple_GetItem(copy, i));
+    }
+  }
+};
+
+/// guard_copy(value, plain, hooks): (copy,) when `value` holds no zero,
+/// (copy, reached, kept) when it does (kept: None, or what _keep_sets
+/// keeps of its sets), or None when it changed while it was copied, or
+/// (without hooks) holds anything but exact builtins. An error that
+/// copying an object in it raises (as copy.deepcopy would) is raised.
+nb::object guardCopy(nb::handle value, nb::handle plainCheck,
+                     nb::handle hooks) {
+  bool hooked = hooks.is_valid() && !hooks.is_none();
+  if (hooked &&
+      (!PyTuple_Check(hooks.ptr()) || PyTuple_Size(hooks.ptr()) != 5 ||
+       !PyDict_Check(PyTuple_GetItem(hooks.ptr(), 4))))
+    throw nb::type_error("guard_copy: hooks is a tuple of five");
+  GuardCopier copier{plainCheck.ptr(), hooked ? hooks.ptr() : nullptr};
+  PyObject *top = value.ptr();
+  PyTypeObject *type = Py_TYPE(top);
+  PyObject *copy = copier.copyOf(top, 0);
+  if (!copy) {
+    if (copier.leafFailed && PyErr_Occurred())
+      throw nb::python_error();
+    PyErr_Clear();
+    return nb::none();
+  }
+  nb::object made = nb::steal(copy);
+  if (!copier.zero)
+    return nb::make_tuple(made);
+  // What _walked takes (an OrderedDict, a subclass it does not walk and a
+  // set are not reached by the note of where their zeros are).
+  bool walked = type == &PyList_Type || type == &PyDict_Type ||
+                type == &PyTuple_Type ||
+                (PyTuple_Check(top) && copier.plain(type)) ||
+                (hooked && (copier.leafKind(type) & ~GuardCopier::kDirect) ==
+                               GuardCopier::kRebuild);
+  if (PyErr_Occurred())
+    PyErr_Clear();
+  bool reached = walked && !copier.unreached;
+  nb::object kept = nb::none();
+  if (copier.sawSet || !copier.leafOf.empty()) {
+    try {
+      nb::dict tables;
+      copier.keepSets(copy, 0, tables);
+      if (nb::len(tables))
+        kept = tables;
+    } catch (const nb::python_error &) {
+      return nb::none();
+    } catch (const nb::builtin_exception &) {
+      PyErr_Clear();
+      return nb::none();
+    }
+  }
+  return nb::make_tuple(made, reached, kept);
+}
+
+/// What was kept of the set `b` in `tables` (a KeptSets, or at depth 0 the
+/// KeptSet of the outermost set itself), or null.
+KeptSet *keptOf(PyObject *b, int depth, PyObject *tables) {
+  if (!tables)
+    return nullptr;
+  PyTypeObject *type = Py_TYPE(tables);
+  KeptSet *kept = nullptr;
+  if (type == gKeptSetsType) {
+    auto *all = reinterpret_cast<KeptSets *>(tables);
+    uintptr_t id = reinterpret_cast<uintptr_t>(b);
+    const uintptr_t *at =
+        std::lower_bound(all->copies, all->copies + all->count, id);
+    if (at != all->copies + all->count && *at == id)
+      kept = reinterpret_cast<KeptSet *>(all->sets[at - all->copies]);
+  } else if (type == gKeptSetType && depth == 0) {
+    kept = reinterpret_cast<KeptSet *>(tables);
+  }
+  return kept && kept->copy == b ? kept : nullptr;
+}
+
+/// Whether the set `a` holds what its deep copy `b` was made from, by what
+/// was kept of `b` (keptOf):
+///
+/// - With no member that holds a zero: `a == b`.
+/// - With IdentityKeys: `a == b`, and `a` holds each of those objects.
+/// - Where over an eighth hold a zero: `a` is walked once against the
+///   members in order; the same objects, or the same bits, are the same.
+/// - Else, or when those cannot tell (in another order, or other objects
+///   that are equal): `a` less the members that hold no zero, as `==` takes
+///   it (one pass, cheaper than `==`), must leave as many members as hold
+///   one, each the same as its equal there (sameObjects).
+///
+/// Without what was kept, a small set is walked by sameMembers and a large
+/// one cannot be told. An error is left for the caller to clear.
+bool sameSets(PyObject *a, PyObject *b, Py_ssize_t size, int depth,
+              PyObject *tables) {
+  KeptSet *kept = keptOf(b, depth, tables);
+  if (!kept)
+    return size <= 16 && sameMembers(a, b, depth, tables);
+  if (kept->size != size)
+    return false;
+  // Held: what was kept stays alive while `==` may run Python code.
+  nb::object held = nb::borrow(reinterpret_cast<PyObject *>(kept));
+  Py_ssize_t holding = kept->holding;
+  if (holding == 0)
+    // No member holds a zero: `==` tells it, as for a set with no zero.
+    return PyObject_RichCompareBool(a, b, Py_EQ) == 1;
+  if (kept->keyCount > 0) {
+    int equal = PyObject_RichCompareBool(a, b, Py_EQ);
+    if (equal != 1)
+      return false;
+    bool all = true;
+    for (Py_ssize_t i = 0; all && i < kept->keyCount; ++i)
+      all = PySet_Contains(a, kept->keys[i]) == 1;
+    if (PyErr_Occurred())
+      return false;
+    if (all)
+      return true;
+  } else if (holding * 8 > size) {
+    bool same = true;
+    PyObject *it = PyObject_GetIter(a);
+    // The set iterator's own next, called directly: an unchanged set is
+    // walked to its end.
+    auto next = it ? reinterpret_cast<iternextfunc>(
+                         PyType_GetSlot(Py_TYPE(it), Py_tp_iternext))
+                   : nullptr;
+    for (Py_ssize_t i = 0; next && same; ++i) {
+      PyObject *member = next(it);
+      if (!member)
+        break;
+      same = i < size &&
+             (reinterpret_cast<uintptr_t>(member) == kept->addresses[i] ||
+              sameObjects(member, kept->order[i], false, depth + 1, tables));
+      Py_DECREF(member);
+    }
+    Py_XDECREF(it);
+    if (!it || PyErr_Occurred())
+      return false;
+    if (same)
+      return true;
+  }
+  // In another order, or other objects. With no member that holds no zero,
+  // the rest is `a`.
+  nb::object rest = PySet_Size(kept->plain) == 0
+                        ? nb::borrow(a)
+                        : nb::steal(PyNumber_Subtract(a, kept->plain));
+  if (!rest.is_valid() || !PyAnySet_Check(rest.ptr()) ||
+      PySet_Size(rest.ptr()) != holding)
+    return false;
+  bool same = true;
+  PyObject *it = PyObject_GetIter(rest.ptr());
+  while (it && same) {
+    PyObject *member = PyIter_Next(it);
+    if (!member)
+      break;
+    PyObject *copied = PyDict_GetItemWithError(kept->zeros, member);
+    same = copied && (member == copied ||
+                      sameObjects(member, copied, false, depth + 1, tables));
+    Py_DECREF(member);
+  }
+  Py_XDECREF(it);
+  return it && same && !PyErr_Occurred();
+}
+
+/// Whether `o` is a complex number: Python's, or one whose type is named
+/// for it (NumPy's complex64 and clongdouble are not subclasses of
+/// complex).
+bool complexNumber(PyObject *o) {
+  if (PyComplex_Check(o))
+    return true;
+  PyObject *name = PyType_GetName(Py_TYPE(o));
+  if (!name) {
+    PyErr_Clear();
+    return false;
+  }
+  Py_ssize_t size = 0;
+  const char *text = PyUnicode_AsUTF8AndSize(name, &size);
+  std::string_view named = text ? std::string_view(text, size) : "";
+  bool found =
+      named.find("complex") != std::string_view::npos || named == "clongdouble";
+  if (!text)
+    PyErr_Clear();
+  Py_DECREF(name);
+  return found;
+}
+
+/// Whether `o` is a number: an int, a float, or one that converts to them
+/// (NumPy's scalars, Decimal, Fraction).
+bool numberLike(PyObject *o) {
+  if (PyFloat_Check(o) || PyLong_Check(o))
+    return true;
+  PyTypeObject *type = Py_TYPE(o);
+  return PyType_GetSlot(type, Py_nb_float) || PyType_GetSlot(type, Py_nb_index);
+}
+
+/// Whether `a` and its copy `b`, equal and of two types, are the same: a
+/// number of another type is so only when it is not zero (0 and -0.0, 0.0
+/// and 0, are equal but differ in sign or type), and neither is complex
+/// (1+0j and 1-0j are equal and nonzero, and equal to 1.0). Out of line,
+/// off sameObjects' own path.
+[[gnu::cold, gnu::noinline]] bool sameAcrossTypes(PyObject *a, PyObject *b) {
+  if (complexNumber(a) || complexNumber(b))
+    return false;
+  bool number = numberLike(a) || numberLike(b);
+  if (!number)
+    return true;
+  int nonzero = PyObject_IsTrue(b);
+  if (nonzero < 0) {
+    PyErr_Clear();
+    return false;
+  }
+  return nonzero == 1;
+}
+
+/// Whether the list (or a list subclass that keeps `==`) `a` holds what
+/// its copy `b` was made from (sameObjects); an exact list in it is walked
+/// here too, without sameObjects' dispatch.
+bool sameLists(PyObject *a, PyObject *b, bool compare, int depth,
+               PyObject *tables) {
+  nb::ft_object2_guard guard(a, b);
+  Py_ssize_t size = listSize(a);
+  if (size != listSize(b))
+    return false;
+#ifndef Py_LIMITED_API
+  // The items in place (both lists are held, under a free-threaded
+  // build too): those that are the same objects are passed over in
+  // blocks; the items are read again after any comparison, which may
+  // run Python code that changes the lists.
+  for (Py_ssize_t i = 0;; ++i) {
+    PyObject *const *itemsA = &PyList_GET_ITEM(a, 0);
+    PyObject *const *itemsB = &PyList_GET_ITEM(b, 0);
+    i = firstDifferent(itemsA, itemsB, i, size);
+    if (i == size)
+      return true;
+    PyObject *itemA = itemsA[i], *itemB = itemsB[i];
+    bool lists = Py_TYPE(itemA) == &PyList_Type &&
+                 Py_TYPE(itemB) == &PyList_Type && depth < 32;
+#ifndef Py_GIL_DISABLED
+    // Two inner lists of the same objects (no Python code runs, and with
+    // the GIL nothing else does): told here, without holding them or a
+    // call.
+    if (lists) {
+      Py_ssize_t count = listSize(itemA);
+      if (count == listSize(itemB) &&
+          firstDifferent(&PyList_GET_ITEM(itemA, 0), &PyList_GET_ITEM(itemB, 0),
+                         0, count) == count)
+        continue;
+    }
+#endif
+    nb::object heldA = nb::borrow(itemA), heldB = nb::borrow(itemB);
+    if (!(lists ? sameLists(itemA, itemB, compare, depth + 1, tables)
+                : sameObjects(itemA, itemB, compare, depth + 1, tables)) ||
+        listSize(a) != size || listSize(b) != size)
+      return false;
+  }
+#else
+  for (size_t i = 0; i < static_cast<size_t>(size); ++i) {
+    auto itemA = listItem(a, i), itemB = listItem(b, i);
+    if (itemA.ptr() == itemB.ptr())
+      continue;
+    // Held: comparing them may run Python code that changes the lists.
+    nb::object heldA = nb::borrow(itemA), heldB = nb::borrow(itemB);
+    if (!sameObjects(heldA.ptr(), heldB.ptr(), compare, depth + 1, tables) ||
+        listSize(a) != size || listSize(b) != size)
+      return false;
+  }
+  return true;
+#endif
+}
+
+bool sameObjects(PyObject *a, PyObject *b, bool compare, int depth,
+                 PyObject *tables) {
+  if (a == b)
+    return true;
+  PyTypeObject *type = Py_TYPE(a);
+  if (depth > 32)
+    return false;
+  if (type == Py_TYPE(b)) {
+    if (type == &PyFloat_Type || type == &PyComplex_Type)
+      return sameNumberBits(a, b, type);
+    PyTypeObject *base = walkedBase(a, type);
+    if (base == &PyTuple_Type) {
+      Py_ssize_t size = PyTuple_Size(a);
+      if (size != PyTuple_Size(b))
+        return false;
+#ifndef Py_LIMITED_API
+      // The items in place: those that are the same objects are passed
+      // over in blocks.
+      PyObject *const *itemsA = &PyTuple_GET_ITEM(a, 0);
+      PyObject *const *itemsB = &PyTuple_GET_ITEM(b, 0);
+      for (Py_ssize_t i = 0;; ++i) {
+        i = firstDifferent(itemsA, itemsB, i, size);
+        if (i == size)
+          return true;
+        nb::object heldA = nb::borrow(itemsA[i]), heldB = nb::borrow(itemsB[i]);
+        if (!sameObjects(heldA.ptr(), heldB.ptr(), compare, depth + 1, tables))
+          return false;
+      }
+#else
+      for (Py_ssize_t i = 0; i < size; ++i) {
+        PyObject *itemA = PyTuple_GetItem(a, i), *itemB = PyTuple_GetItem(b, i);
+        if (itemA == itemB)
+          continue;
+        nb::object heldA = nb::borrow(itemA), heldB = nb::borrow(itemB);
+        if (!sameObjects(itemA, itemB, compare, depth + 1, tables))
+          return false;
+      }
+      return true;
+#endif
+    }
+    if (base == &PyList_Type)
+      return sameLists(a, b, compare, depth, tables);
+    if (base == &PyDict_Type) {
+      nb::ft_object2_guard guard(a, b);
+      if (PyDict_Size(a) != PyDict_Size(b))
+        return false;
+      Py_ssize_t i = 0, j = 0;
+      PyObject *keyA, *valueA, *keyB, *valueB;
+      while (PyDict_Next(a, &i, &keyA, &valueA)) {
+        if (!PyDict_Next(b, &j, &keyB, &valueB) || keyA != keyB)
+          return false;
+        if (valueA == valueB)
+          continue;
+        nb::object heldA = nb::borrow(valueA), heldB = nb::borrow(valueB);
+        if (!sameObjects(heldA.ptr(), heldB.ptr(), compare, depth + 1,
+                         tables) ||
+            PyDict_Size(a) != PyDict_Size(b))
+          return false;
+      }
+      return true;
+    }
+    if (type == &PySet_Type || type == &PyFrozenSet_Type) {
+      Py_ssize_t size = PySet_Size(a);
+      if (size != PySet_Size(b))
+        return false;
+      bool same = sameSets(a, b, size, depth, tables);
+      if (PyErr_Occurred()) {
+        PyErr_Clear();
+        return false;
+      }
+      return same;
+    }
+  }
+  if (!compare)
+    return false;
+  int equal = PyObject_RichCompareBool(a, b, Py_EQ);
+  if (equal < 0) {
+    PyErr_Clear();
+    return false;
+  }
+  if (!equal)
+    return false;
+  if (type == Py_TYPE(b))
+    return true;
+  return sameAcrossTypes(a, b);
+}
+
+/// Whether `n` items of `Size` bytes, from `p` and `q` with their strides,
+/// have the same bytes: read as integers whose differences are or-ed, in
+/// blocks, without a call or a branch per item.
+template <size_t Size>
+bool sameItems(const char *p, const char *q, Py_ssize_t n, Py_ssize_t sp,
+               Py_ssize_t sq) {
+  using Word =
+      std::conditional_t<Size == 2, uint16_t,
+                         std::conditional_t<Size == 4, uint32_t, uint64_t>>;
+  constexpr size_t words = Size < 8 ? 1 : Size / 8;
+  for (Py_ssize_t start = 0; start < n; start += 256) {
+    Py_ssize_t end = std::min<Py_ssize_t>(n, start + 256);
+    Word diff = 0;
+    for (Py_ssize_t i = start; i < end; ++i) {
+      const char *a = p + i * sp, *b = q + i * sq;
+      for (size_t w = 0; w < words; ++w) {
+        Word x, y;
+        std::memcpy(&x, a + w * sizeof(Word), sizeof(Word));
+        std::memcpy(&y, b + w * sizeof(Word), sizeof(Word));
+        diff |= x ^ y;
+      }
+    }
+    if (diff)
+      return false;
+  }
+  return true;
+}
+
+bool sameAxes(const char *p, const char *q, const Py_buffer &x,
+              const Py_buffer &y, int axis) {
+  Py_ssize_t n = x.shape[axis], sp = x.strides[axis], sq = y.strides[axis];
+  Py_ssize_t size = x.itemsize;
+  if (axis + 1 < x.ndim) {
+    for (Py_ssize_t i = 0; i < n; ++i, p += sp, q += sq)
+      if (!sameAxes(p, q, x, y, axis + 1))
+        return false;
+    return true;
+  }
+  if (sp == size && sq == size)
+    return std::memcmp(p, q, static_cast<size_t>(n * size)) == 0;
+  switch (size) {
+  case 2:
+    return sameItems<2>(p, q, n, sp, sq);
+  case 4:
+    return sameItems<4>(p, q, n, sp, sq);
+  case 8:
+    return sameItems<8>(p, q, n, sp, sq);
+  case 16:
+    return sameItems<16>(p, q, n, sp, sq);
+  default:
+    for (Py_ssize_t i = 0; i < n; ++i, p += sp, q += sq)
+      if (std::memcmp(p, q, static_cast<size_t>(size)) != 0)
+        return false;
+    return true;
+  }
+}
+
+/// Whether `a` and its copy `b`, objects of one type that export buffers
+/// (a kernel guard's check of a float or complex numpy array,
+/// kernel/_guard.py), have the same shape, item format and bytes: a sign of
+/// zero is a change, a NaN of the same bits is the same. Read in place, any
+/// strides, no copy. False also when either exports none (it cannot tell).
+bool sameBuffers(PyObject *a, PyObject *b) {
+  if (Py_TYPE(a) != Py_TYPE(b))
+    return false;
+  Py_buffer x, y;
+  if (PyObject_GetBuffer(a, &x, PyBUF_RECORDS_RO) != 0) {
+    PyErr_Clear();
+    return false;
+  }
+  if (PyObject_GetBuffer(b, &y, PyBUF_RECORDS_RO) != 0) {
+    PyErr_Clear();
+    PyBuffer_Release(&x);
+    return false;
+  }
+  bool same = x.ndim == y.ndim && x.itemsize == y.itemsize && x.len == y.len &&
+              x.format && y.format && std::strcmp(x.format, y.format) == 0;
+  for (int i = 0; same && i < x.ndim; ++i)
+    same = x.shape[i] == y.shape[i];
+  if (same && x.len > 0) {
+    const char *p = static_cast<const char *>(x.buf),
+               *q = static_cast<const char *>(y.buf);
+    same = x.ndim == 0 || !x.strides || !y.strides
+               ? std::memcmp(p, q, static_cast<size_t>(x.len)) == 0
+               : sameAxes(p, q, x, y, 0);
+  }
+  PyBuffer_Release(&y);
+  PyBuffer_Release(&x);
+  return same;
+}
 
 mlir::DialectRegistry makeRegistry() {
   mlir::DialectRegistry reg;
@@ -14218,6 +15986,41 @@ void controllerInit(nb::handle self, nb::args args, nb::kwargs kwargs) {
     throw nb::python_error();
 }
 
+/// same_objects(a, b, compare, tables): sameObjects called the CPython
+/// way (vectorcall, no binding dispatch), as each guard check of a
+/// container holding a zero calls it once.
+PyObject *sameObjectsCall(PyObject *, PyObject *const *args, Py_ssize_t count) {
+  if (count != 4) {
+    PyErr_SetString(PyExc_TypeError,
+                    "same_objects takes a, b, compare and tables");
+    return nullptr;
+  }
+  int compare = PyObject_IsTrue(args[2]);
+  if (compare < 0)
+    return nullptr;
+  PyObject *tables = args[3];
+  PyObject *held =
+      Py_TYPE(tables) == gKeptSetsType || Py_TYPE(tables) == gKeptSetType
+          ? tables
+          : nullptr;
+  bool same = sameObjects(args[0], args[1], compare == 1, 0, held);
+  if (PyErr_Occurred())
+    PyErr_Clear();
+  return PyBool_FromLong(same);
+}
+
+PyMethodDef gSameObjectsDef = {
+    "same_objects",
+    reinterpret_cast<PyCFunction>(
+        reinterpret_cast<void (*)(void)>(sameObjectsCall)),
+    METH_FASTCALL,
+    "same_objects(a, b, compare, tables, /)\n--\n\n"
+    "whether a holds what its deep copy b was made from: lists, tuples and "
+    "dicts walked, floats and complex numbers by their bits, other objects "
+    "by identity, or with compare by ==; a kernel guard's check of a "
+    "container that holds a zero (false: it cannot tell); tables: what was "
+    "kept of the sets in b (kept_sets), or of b itself (kept_set), or None"};
+
 PyMethodDef gControllerNewDef = {
     "controller_new",
     reinterpret_cast<PyCFunction>(
@@ -15122,6 +16925,42 @@ NB_MODULE(_cudaq_pulse_native, m) {
       "of a kernel's locals",
       nb::arg("mapping"), nb::arg("first"), nb::arg("second"));
 
+  m.def("identity_key", &identityKey,
+        "a key a set's lookup finds only where the set holds target itself; "
+        "a kernel guard's check of a set's members that hold a zero",
+        nb::arg("target"));
+
+  m.def(
+      "same_buffers",
+      [](nb::handle a, nb::handle b) { return sameBuffers(a.ptr(), b.ptr()); },
+      "whether a and its copy b, of one type, export buffers of the same "
+      "shape, item format and bytes, read in place; a kernel guard's check "
+      "of a float or complex numpy array (false: it cannot tell)",
+      nb::arg("a"), nb::arg("b"));
+
+  makeIdentityKeyType();
+  makeKeptSetTypes();
+  m.def("kept_set", &keptSet,
+        "what a kernel guard keeps of the set or frozenset copy, built once: "
+        "order, its members in the order of the set it was copied from; "
+        "plain, a frozenset of those that hold no zero; zeros, a dict of "
+        "each that does to itself; keys, identity keys of those or ()",
+        nb::arg("copy"), nb::arg("order"), nb::arg("plain"), nb::arg("zeros"),
+        nb::arg("keys"));
+  m.def("guard_copy", &guardCopy,
+        "what a kernel guard keeps of a container, made in one pass: "
+        "(copy,) when it holds no zero, (copy, reached, kept) when it does, "
+        "None for a container of another type; plain tells a tuple "
+        "subclass that is a plain one (a namedtuple); hooks, (leaf_kind, "
+        "deepcopy, leaf_zeros, keep_sets, dispatch_table), takes any other "
+        "object, or "
+        "without them it is None too",
+        nb::arg("value"), nb::arg("plain"), nb::arg("hooks") = nb::none());
+  m.def("kept_sets", &keptSets,
+        "the kept sets of a copy, found by the set each is of; same_objects' "
+        "tables",
+        nb::arg("sets"));
+
   gObjectNew =
       reinterpret_cast<newfunc>(PyType_GetSlot(&PyBaseObject_Type, Py_tp_new));
   gCouplingLinesKey = PyUnicode_InternFromString("coupling_lines");
@@ -15139,6 +16978,11 @@ NB_MODULE(_cudaq_pulse_native, m) {
       !gNewKey || !controllerNewFunction)
     throw nb::python_error();
   m.attr("controller_new") = nb::steal(controllerNewFunction);
+  PyObject *sameObjectsFunction =
+      PyCFunction_NewEx(&gSameObjectsDef, nullptr, moduleName.ptr());
+  if (!sameObjectsFunction)
+    throw nb::python_error();
+  m.attr("same_objects") = nb::steal(sameObjectsFunction);
   m.def("take_coupling_lines", &takeCouplingLines,
         nb::sig("def take_coupling_lines(cls: type) -> None"),
         "Record Controller, whose __new__ (controller_new) takes "

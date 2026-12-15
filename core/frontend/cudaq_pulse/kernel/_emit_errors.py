@@ -261,6 +261,17 @@ def line_op_arity_error(fname: str, count: int) -> CompilationError:
     return CompilationError(message, code="wrong_argument")
 
 
+def compiled_kernel_call(compiled: Any) -> CompilationError:
+    """The error for calling *compiled*, what ``cudaq_pulse.compile`` returns,
+    in a kernel."""
+    name = compiled.kernel.__name__
+    return CompilationError(
+        f"a compiled kernel, cudaq_pulse.compile({name}), runs from Python and is not "
+        f"called in a kernel; call the kernel itself, {name}(...)",
+        code="unsupported_construct",
+    )
+
+
 def no_broadcast_line(count: int) -> CompilationError:
     """The error for ``get_drive_line`` given *count* qudits when the control
     system has no broadcast drive line."""

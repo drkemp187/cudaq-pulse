@@ -377,6 +377,25 @@ def test_typing_sequence_hints_are_lists():
     assert scaled.name == "scaled"
 
 
+def test_a_function_declared_again_reads_its_rebound_alias():
+    cell = textwrap.dedent(
+        """
+        from __future__ import annotations
+        import cudaq_pulse as pulse
+
+        @pulse.classical(max_latency_ns=1)
+        def decode(s: Syndrome) -> bool:
+            return bool(s[0])
+        """
+    )
+    namespace = {"Syndrome": pulse.Length[pulse.Bits, 4]}
+    exec(cell, namespace)  # noqa: S102 - a notebook cell, run again after the alias changes
+    assert [a.descriptor for a in namespace["decode"].args] == ["bits:4"]
+    namespace["Syndrome"] = pulse.Length[pulse.Bits, 8]
+    exec(cell, namespace)  # noqa: S102
+    assert [a.descriptor for a in namespace["decode"].args] == ["bits:8"]
+
+
 def test_stated_lengths():
     @pulse.classical(max_latency_ns=1)
     def scale(

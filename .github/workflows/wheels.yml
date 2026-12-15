@@ -124,15 +124,17 @@ jobs:
             echo "artifact=$artifact"
           } >> "$GITHUB_OUTPUT"
 
-  wheels:
-    name: wheels (${{ matrix.platform }})
+  # cudaq-pulse-tools, one py3-none wheel per platform, first: every
+  # cudaq-pulse wheel job installs it from tools-wheelhouse/ to run its tests
+  # (before-test in pyproject.toml).
+  tools-wheels:
+    name: tools wheel (${{ matrix.platform }})
     needs: version
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     # Empty, and so ignored, unless the run is a rehearsal. On Linux,
     # environment-pass in each pyproject.toml hands them to the container.
     env:
-      SETUPTOOLS_SCM_PRETEND_VERSION_FOR_CUDAQ_PULSE: ${{ needs.version.outputs.pretend }}
       SETUPTOOLS_SCM_PRETEND_VERSION_FOR_CUDAQ_PULSE_TOOLS: ${{ needs.version.outputs.pretend }}
     strategy:
       fail-fast: false
@@ -153,30 +155,23 @@ jobs:
         with:
           unpack: ${{ runner.os == 'macOS' }}
 
-      # cudaq-pulse-tools first: the cudaq-pulse tests install it from
-      # tools-wheelhouse/ (before-test in pyproject.toml).
       - name: Build the cudaq-pulse-tools wheel
         uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         with:
           package-dir: packaging/cudaq-pulse-tools
           output-dir: tools-wheelhouse
 
-      - name: Build the cudaq-pulse wheels
-        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
-
-      - name: Gather both distributions' wheels
-        run: cp tools-wheelhouse/*.whl wheelhouse/
-
       # PyPI rejects files over 100 MiB unless the project has a raised limit.
       - name: Check wheel sizes
         env:
           PLATFORM: ${{ matrix.platform }}
+          WHEELS: tools-wheelhouse
         run: |
           python3 - <<'EOF'
           import os, pathlib, sys
           limit_mib = 90
           rows, oversized = [], []
-          for wheel in sorted(pathlib.Path("wheelhouse").glob("*.whl")):
+          for wheel in sorted(pathlib.Path(os.environ["WHEELS"]).glob("*.whl")):
               mib = wheel.stat().st_size / (1024 * 1024)
               rows.append(f"| `{wheel.name}` | {mib:.1f} |")
               if mib > limit_mib:
@@ -192,12 +187,88 @@ jobs:
 
       - name: Check wheel contents, licenses and metadata
         run: |
-          python3 tools/check-wheel-contents.py wheelhouse/*.whl
+          python3 tools/check-wheel-contents.py tools-wheelhouse/*.whl
+          pipx run --spec 'twine>=6' twine check --strict tools-wheelhouse/*.whl
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: intermediate-wheels-${{ matrix.platform }}-tools
+          path: tools-wheelhouse/*.whl
+          if-no-files-found: error
+          retention-days: 14
+
+  # One cudaq-pulse wheel per job: a CPython (cp312 to cp315, cp314t) on a
+  # platform, so that each job builds and tests one wheel well inside its
+  # timeout. Consumers take a platform's wheels by the pattern
+  # intermediate-wheels-<platform>-*.
+  wheels:
+    name: wheels (${{ matrix.os.platform }}, ${{ matrix.python }})
+    needs: [version, tools-wheels]
+    runs-on: ${{ matrix.os.runner }}
+    timeout-minutes: 180
+    env:
+      SETUPTOOLS_SCM_PRETEND_VERSION_FOR_CUDAQ_PULSE: ${{ needs.version.outputs.pretend }}
+      CIBW_BUILD: ${{ matrix.python }}-*
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - { platform: linux-x86_64, runner: ubuntu-24.04 }
+          - { platform: linux-aarch64, runner: ubuntu-24.04-arm }
+          - { platform: macos-aarch64, runner: macos-15 }
+        python: [cp312, cp313, cp314, cp315, cp314t]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/mlir-toolchain
+        with:
+          unpack: ${{ runner.os == 'macOS' }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: intermediate-wheels-${{ matrix.os.platform }}-tools
+          path: tools-wheelhouse
+
+      - name: Build the cudaq-pulse wheel
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
+
+      # PyPI rejects files over 100 MiB unless the project has a raised limit.
+      - name: Check wheel sizes
+        env:
+          PLATFORM: ${{ matrix.os.platform }}
+          WHEELS: wheelhouse
+        run: |
+          python3 - <<'EOF'
+          import os, pathlib, sys
+          limit_mib = 90
+          rows, oversized = [], []
+          for wheel in sorted(pathlib.Path(os.environ["WHEELS"]).glob("*.whl")):
+              mib = wheel.stat().st_size / (1024 * 1024)
+              rows.append(f"| `{wheel.name}` | {mib:.1f} |")
+              if mib > limit_mib:
+                  oversized.append(wheel.name)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"### Wheel sizes ({os.environ['PLATFORM']}), limit {limit_mib} MiB\n\n")
+              summary.write("| wheel | MiB |\n|---|---:|\n" + "\n".join(rows) + "\n")
+          print("\n".join(rows))
+          for name in oversized:
+              print(f"::error::{name} exceeds {limit_mib} MiB")
+          sys.exit(1 if oversized or not rows else 0)
+          EOF
+
+      # The tools wheel is checked beside it: a cudaq-pulse wheel requires
+      # cudaq-pulse-tools at its version, whose wheel must be among those.
+      - name: Check wheel contents, licenses and metadata
+        run: |
+          python3 tools/check-wheel-contents.py wheelhouse/*.whl tools-wheelhouse/*.whl
           pipx run --spec 'twine>=6' twine check --strict wheelhouse/*.whl
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: intermediate-wheels-${{ matrix.platform }}
+          name: intermediate-wheels-${{ matrix.os.platform }}-${{ matrix.python }}
           path: wheelhouse/*.whl
           if-no-files-found: error
           retention-days: 14
@@ -279,8 +350,9 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: intermediate-wheels-${{ matrix.platform }}
+          pattern: intermediate-wheels-${{ matrix.platform }}-*
           path: wheelhouse
+          merge-multiple: true
 
       - name: Install and test cudaq-pulse
         run: bash tools/ci/install-test.sh --python "${{ matrix.python }}" base

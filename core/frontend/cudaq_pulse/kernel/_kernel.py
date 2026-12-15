@@ -825,13 +825,7 @@ class Kernel[**P]:
                         "compile the kernel for it"
                     )
                 if isinstance(v, bool) or not isinstance(v, (int, float)):
-                    try:
-                        v = v.__float__()
-                    except AttributeError:
-                        raise InvalidTypeError(
-                            f"{self.__name__}(): argument {self._names[i]!r} must be a "
-                            f"real number, not {type(v).__name__}"
-                        ) from None
+                    v = self._real(i, v)
                 v = float(v)
                 if v != v:
                     from .._errors import InvalidValueError
@@ -842,6 +836,20 @@ class Kernel[**P]:
                     )
             out.append(v)
         return out
+
+    # The value of float argument *i*, *v*, neither a float nor an int: its
+    # __float__, refused for a bool, as bind() refuses one.
+    def _real(self, i: int, v: Any) -> Any:
+        if (
+            isinstance(v, bool)
+            or not hasattr(v, "__float__")
+            or (type(v).__module__ == "numpy" and type(v).__name__ in ("bool", "bool_"))
+        ):
+            raise InvalidTypeError(
+                f"{self.__name__}(): argument {self._names[i]!r} must be a "
+                f"real number, not {type(v).__name__}"
+            )
+        return v.__float__()
 
     def _specialize(self, values: tuple[Any, ...], target: Any, options: CompileOptions) -> _Entry:
         if target.control_system is not None and options.machine is _DEFAULT_MACHINE:
@@ -1036,8 +1044,8 @@ class CompiledKernel[**P]:
     ``ck(*args)`` runs the kernel on the quantum system of the qudit handles passed
     and returns what the kernel returns. It holds one specialization per
     quantum system and static argument values, built on first use and never
-    evicted. A kernel pinned to a quantum system and without static parameters is
-    built when it is compiled.
+    evicted. A kernel pinned to a quantum system whose parameters are all
+    ``float`` is built when it is compiled.
 
     It pickles as its kernel (by reference), options and quantum system, without
     its specializations, which compile again on first use where it is
@@ -1094,6 +1102,8 @@ class CompiledKernel[**P]:
         if general is None:
             if self.kernel._split[0]:
                 why = f"is specialized on {', '.join(self.kernel.static_parameters)}"
+            elif self.quantum_system is not None:
+                why = "is built for the qudits and list lengths each call passes"
             else:
                 why = (
                     "has no quantum system until it is called; pin one with compile(k, "

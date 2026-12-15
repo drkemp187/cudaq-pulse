@@ -12,7 +12,7 @@ skipped and listed in the job summary; a plan with no row left fails.
 
 The rows follow what the GPU code varies on: the CUDA major of the extra,
 the driver (each major's minimum, which [cu13] must refuse on an older
-one), the CPU architecture and the Python version of the abi3 wheel. The
+one), the CPU architecture and the Python version of the wheel. The
 wheels run in images without a CUDA toolkit; the source build runs in the
 CUDA 12.9 development image. ``quick`` rows run on every push, ``full``
 adds the rest on release tags and manual runs. Free-threaded Python has no

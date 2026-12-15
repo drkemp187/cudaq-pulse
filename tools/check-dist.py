@@ -8,10 +8,10 @@ Usage: python tools/check-dist.py --version VERSION [--release]
                                   [--max-mib N] [--skip-twine] BUNDLE
 
 BUNDLE/dist/ must hold exactly the files of one version: for each of
-manylinux_2_28 x86_64, manylinux_2_28 aarch64 and macOS 11 arm64, a
-cudaq-pulse cp312-abi3 wheel, a cudaq-pulse cp314-cp314t wheel and a
-cudaq-pulse-tools py3-none wheel, each with that one platform tag (such as
-cudaq_pulse-0.1.0-cp312-abi3-manylinux_2_28_x86_64.whl), and one
+manylinux_2_28 x86_64, manylinux_2_28 aarch64 and macOS 11 arm64, the
+cudaq-pulse cp312-cp312 to cp315-cp315 and cp314-cp314t wheels
+and a cudaq-pulse-tools py3-none wheel, each with that one platform tag
+(such as cudaq_pulse-0.1.0-cp312-cp312-manylinux_2_28_x86_64.whl), and one
 cudaq-pulse sdist. Every file must
 be named and carry metadata for exactly VERSION, a public PEP 440 version
 (an index rejects a local version, X.Y.Z+...); with --release it must be a
@@ -50,7 +50,10 @@ _PLATFORMS = {
 }
 # (distribution, python tag, abi tag) of the wheels each platform needs.
 _WHEELS = [
-    ("cudaq-pulse", "cp312", "abi3"),
+    ("cudaq-pulse", "cp312", "cp312"),
+    ("cudaq-pulse", "cp313", "cp313"),
+    ("cudaq-pulse", "cp314", "cp314"),
+    ("cudaq-pulse", "cp315", "cp315"),
     ("cudaq-pulse", "cp314", "cp314t"),
     ("cudaq-pulse-tools", "py3", "none"),
 ]

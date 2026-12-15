@@ -848,9 +848,11 @@ component tables. `tools/check-wheel-contents.py` checks the built wheels
 for the license files, the notices (and any library a wheel repair grafted),
 and for CUDA or GPL/LGPL libraries.
 
-The abi3 wheels build the extension against the limited Python API
-(`Py_LIMITED_API`), which a development build never sets, so a macro such
-as `PyList_SET_ITEM` builds everywhere but in the wheels. Check a change to
+The wheels build the extension against the full C API, one per CPython
+version, so that its in-place reads compile in. Its sources keep a form for
+the limited Python API (`Py_LIMITED_API`) as well, so that a stable-ABI
+build stays possible; nothing builds that form, so a macro such as
+`PyList_SET_ITEM` outside it would break it unseen. Check a change to
 `core/mlir/bindings` against it with
 `python tools/check-limited-api.py build/dev`, which CI's test job runs.
 
@@ -904,8 +906,9 @@ after its release. [zizmor](https://docs.zizmor.sh/) audits the workflows
   builds with GPU support and runs the GPU tests (see [GPU CI](#gpu-ci)).
   The pytest suite runs at the [test levels](#test-levels) of the event.
 - `wheels.yml`: cibuildwheel for the `cudaq-pulse-tools` wheel (`py3-none`)
-  first, then the `cudaq-pulse` wheels for `cp312-abi3` (3.12 and newer) and
-  `cp314-cp314t` (free-threaded 3.14, which has no stable ABI), on
+  in one job per platform, then the `cudaq-pulse` wheels for `cp312` to
+  `cp315` (one per GIL CPython) and `cp314-cp314t` (free-threaded 3.14),
+  each in a job of its own (`CIBW_BUILD`), on
   manylinux_2_28 (x86_64, aarch64, with the CUDA 12 and CUDA 13 runtimes) and
   macOS arm64 (compiler-only), plus an sdist. Each wheel is size-gated and
   `tools/check-wheel-contents.py` checks both layouts. It then installs
@@ -996,7 +999,7 @@ following what the GPU code varies on:
   doctor and `pytest -m gpu`. On every push to `main` it runs `[cu12]`
   and `[cu13]` on x86_64 with the newest driver. Release tags and manual
   runs with `gpu` also run both extras on aarch64 and on x86_64 with the
-  oldest driver, plus `[cu13]` on the newest Python (the abi3 wheel). On
+  oldest driver, plus `[cu13]` on the newest Python. On
   the oldest driver, an extra whose minimum driver (CUDA 12.0 for `[cu12]`,
   CUDA 13.0 for `[cu13]`) is newer than the installed one must be refused
   by the doctor with that reason; on any other row an old driver fails the
@@ -1129,10 +1132,10 @@ push that is no longer the newest commit of `main` when its run would end has
 none, since the next push cancels that run):
 
 ```text
-dist/          the cudaq-pulse wheels (cp312-abi3 and cp314-cp314t) and the
+dist/          the cudaq-pulse wheels (cp312 to cp315, cp314t) and the
                cudaq-pulse-tools wheel (py3-none) for each of
                manylinux_2_28 x86_64, manylinux_2_28 aarch64 and macOS arm64,
-               and the cudaq-pulse sdist: ten files of one version
+               and the cudaq-pulse sdist: 19 files of one version
 SHA256SUMS     their SHA-256 digests (`sha256sum --check SHA256SUMS`)
 MANIFEST.json  each file's distribution, version, tags, size and digest
 ```

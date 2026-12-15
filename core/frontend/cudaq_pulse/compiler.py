@@ -1653,7 +1653,10 @@ class ScheduledKernel:
         acquisition a ``pulse.probe`` anchors (``pulse.acquire``), with its
         window, weights and discriminator. A program that measures with
         acquisitions is read this way: ``export_to_controller`` does not
-        carry them. *controller* is as ``export_to_controller``'s."""
+        carry them. Each line has the ``native_frequency_hz`` its tone
+        starts every shot at, also in a program whose qudits are bound per
+        call, where ``export_to_controller`` names it as a symbol instead.
+        *controller* is as ``export_to_controller``'s."""
         from ._detail import detail
 
         return detail(self, controller)
@@ -3295,7 +3298,7 @@ def compile[**P](
     quantum_system:
         Pin the compiled kernel to one quantum system: a call with handles of
         another raises ``QuantumSystemMismatchError``, and a call without handles
-        runs on it. A pinned kernel without static parameters is built now.
+        runs on it. A pinned kernel whose parameters are all ``float`` is built now.
     """
     from .kernel._kernel import CompiledKernel, Kernel, _check_quantum_system
 

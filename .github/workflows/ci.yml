@@ -157,8 +157,8 @@ jobs:
       - name: Every pass has a lit test
         run: uv run --no-sync python tools/check-pass-lit-tests.py build/dev/bin/cudaq-pulse-opt
 
-      # The wheels build the extension against the limited API; build/dev
-      # does not.
+      # The extension's sources keep a form for the limited API, which no
+      # build compiles.
       - name: The extension compiles against the limited API
         run: uv run --no-sync python tools/check-limited-api.py build/dev
 

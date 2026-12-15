@@ -378,6 +378,26 @@ def test_loops_of_different_periods_are_counted_copy_by_copy_up_to_a_bound():
     _lower(_drifting(10**15), system, "asap", *system.qudits[:3])
 
 
+def test_copies_that_several_edges_reach_are_counted_once():
+    # Nested rolled loops whose lines drift apart, then an idle stretch:
+    # about 6,400 copies, each near hundreds of the edges the check looks at.
+    @pulse.kernel
+    def trains(a, b):
+        da = get_drive_line(a)
+        db = get_drive_line(b)
+        for _ in range(97):
+            for _ in range(65):
+                drive(da, square(32, 0.05))
+                drive(db, square(16, 0.05))
+                drive(db, square(16, 0.05))
+        for _ in range(66):
+            for _ in range(5):
+                wait(db, 12)
+
+    system = _system(max_concurrent_drives=2)
+    _lower(trains, system, "alap", *system.qudits[:2])
+
+
 def _counted_plainly(limit, played):
     """What ``_AtOnce.sweep`` finds, counted the plain way: at each pulse's
     start, that pulse and every one before it that has not ended, in the

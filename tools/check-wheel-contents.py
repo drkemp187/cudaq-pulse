@@ -8,9 +8,9 @@ Usage: python tools/check-wheel-contents.py DIST_FILE [DIST_FILE ...]
 Every wheel has a manylinux_2_28 (x86_64, aarch64) or macosx_11_0_arm64
 platform, and its licenses under .dist-info/licenses and named in METADATA.
 
-A cudaq-pulse wheel: the cp312-abi3 tag, or cp314-cp314t for free-threaded
-CPython; the package, py.typed, the backends package, the two native
-extensions built for that tag (the main one and the walk's, in the backends
+A cudaq-pulse wheel: a cp312-cp312 to cp315-cp315 tag, or cp314-cp314t
+for free-threaded CPython; the package, py.typed, the backends package,
+the two native extensions built for that tag (the main one and the walk's, in the backends
 package) and their stubs, and __builtins__.pyi at
 the root re-exporting exactly cudaq_pulse.ops.__all__; on Linux both CUDA runtime libraries; a
 requirement of exactly cudaq-pulse-tools==<its version>, whose wheel for its
@@ -82,11 +82,13 @@ def _notices() -> ModuleType:
 
 
 _PLATFORMS = re.compile(r"(manylinux_2_28_(x86_64|aarch64)|macosx_11_0_arm64)")
-# The file name each wheel tag gives an extension: the abi3 one for GIL
-# builds of 3.12 and newer, and a per-version one for free-threaded CPython,
-# which has no stable ABI before abi3t.
+# The file name each wheel tag gives an extension: one per CPython, GIL or
+# free-threaded.
 _EXTENSIONS = {
-    ("cp312", "abi3"): r"\.abi3\.so",
+    ("cp312", "cp312"): r"\.cpython-312-[\w-]+\.so",
+    ("cp313", "cp313"): r"\.cpython-313-[\w-]+\.so",
+    ("cp314", "cp314"): r"\.cpython-314-[\w-]+\.so",
+    ("cp315", "cp315"): r"\.cpython-315-[\w-]+\.so",
     ("cp314", "cp314t"): r"\.cpython-314t-[\w-]+\.so",
 }
 # The extensions every wheel carries, by folder: the main one, and the

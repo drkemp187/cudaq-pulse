@@ -47,8 +47,9 @@ endif()
 if(NOT Python_EXECUTABLE)
   set(Python_EXECUTABLE "${Python3_EXECUTABLE}")
 endif()
-# scikit-build-core sets SKBUILD_SABI_COMPONENT when it tags the wheel abi3
-# (wheel.py-api, Python >= 3.12), which nanobind's STABLE_ABI requires.
+# scikit-build-core sets SKBUILD_SABI_COMPONENT only for an abi3 wheel
+# (wheel.py-api), which nanobind's STABLE_ABI requires; pyproject.toml sets
+# none, so every build is against the full C API of its one CPython.
 find_package(Python 3.12 REQUIRED
   COMPONENTS Interpreter Development.Module ${SKBUILD_SABI_COMPONENT})
 

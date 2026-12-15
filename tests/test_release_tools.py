@@ -120,9 +120,9 @@ def test_limited_api_reads_project_setting():
     tool = _load("check-limited-api")
     project_file = _TOOLS.parent / "pyproject.toml"
     project = tomllib.loads(project_file.read_text())
-    api = project["tool"]["scikit-build"]["wheel"]["py-api"]
+    floor = project["project"]["requires-python"]
 
-    version_number = int(api[3:])
+    version_number = int(floor.removeprefix(">=3."))
     expected = f"0x03{version_number:02X}0000"
 
     assert tool.limited_api() == expected
@@ -133,11 +133,11 @@ def test_limited_api_with_temporary_project_file(tmp_path, monkeypatch):
     project_file = tmp_path / "pyproject.toml"
     monkeypatch.setattr(tool, "ROOT", tmp_path)
 
-    project_file.write_text('[tool.scikit-build.wheel]\npy-api = "cp313"\n')
+    project_file.write_text('[project]\nrequires-python = ">=3.13"\n')
     assert tool.limited_api() == "0x030D0000"
 
-    project_file.write_text('[tool.scikit-build.wheel]\npy-api = "abi3"\n')
-    with pytest.raises(SystemExit, match="is not cp3XX"):
+    project_file.write_text('[project]\nrequires-python = "~=3.12"\n')
+    with pytest.raises(SystemExit, match="is not >=3.X"):
         tool.limited_api()
 
 
@@ -318,8 +318,8 @@ def _bundle(tmp_path, version="0.1.0rc1"):
     dist.mkdir(parents=True)
     _dist_file(dist, "cudaq-pulse", version)
     for platform in _DIST_PLATFORMS:
-        _dist_file(dist, "cudaq-pulse", version, f"cp312-abi3-{platform}")
-        _dist_file(dist, "cudaq-pulse", version, f"cp314-cp314t-{platform}")
+        for tags in ("cp312-cp312", "cp313-cp313", "cp314-cp314", "cp315-cp315", "cp314-cp314t"):
+            _dist_file(dist, "cudaq-pulse", version, f"{tags}-{platform}")
         _dist_file(dist, "cudaq-pulse-tools", version, f"py3-none-{platform}")
     return dist
 
@@ -334,13 +334,13 @@ def test_a_bundle_needs_every_file_once_at_its_version(tmp_path):
     check = _load("check-dist")
     dist = _bundle(tmp_path)
     (dist / "cudaq_pulse_tools-0.1.0rc1-py3-none-macosx_11_0_arm64.whl").unlink()
-    _dist_file(dist, "cudaq-pulse", "0.1.0rc1", "cp313-cp313-manylinux_2_28_x86_64")
-    _dist_file(dist, "cudaq-pulse", "0.1.0rc2", "cp312-abi3-win_amd64")
+    _dist_file(dist, "cudaq-pulse", "0.1.0rc1", "cp312-abi3-manylinux_2_28_x86_64")
+    _dist_file(dist, "cudaq-pulse", "0.1.0rc2", "cp312-cp312-win_amd64")
     _dist_file(dist, "cudaq-pulse", "0.1.0rc0")
     (dist / "SHA256SUMS").write_text("")
     problems = check.check_files(sorted(dist.iterdir()), "0.1.0rc1", 90)
     assert "missing cudaq_pulse_tools py3-none wheel for macos-arm64" in problems
-    assert any("cp313-cp313" in p and "not one of the expected" in p for p in problems)
+    assert any("cp312-abi3" in p and "not one of the expected" in p for p in problems)
     assert any("win_amd64" in p and "file name version 0.1.0rc2" in p for p in problems)
     assert any(p.startswith("more than one cudaq_pulse sdist") for p in problems)
     assert "SHA256SUMS: not a wheel or sdist" in problems
@@ -349,22 +349,22 @@ def test_a_bundle_needs_every_file_once_at_its_version(tmp_path):
 def test_a_bundle_wheel_has_one_platform_tag(tmp_path):
     check = _load("check-dist")
     dist = _bundle(tmp_path)
-    (dist / "cudaq_pulse-0.1.0rc1-cp312-abi3-manylinux_2_28_x86_64.whl").unlink()
+    (dist / "cudaq_pulse-0.1.0rc1-cp312-cp312-manylinux_2_28_x86_64.whl").unlink()
     double = "manylinux_2_27_x86_64.manylinux_2_28_x86_64"
-    _dist_file(dist, "cudaq-pulse", "0.1.0rc1", f"cp312-abi3-{double}")
+    _dist_file(dist, "cudaq-pulse", "0.1.0rc1", f"cp312-cp312-{double}")
     problems = check.check_files(sorted(dist.iterdir()), "0.1.0rc1", 90)
-    name = f"cudaq_pulse-0.1.0rc1-cp312-abi3-{double}.whl"
+    name = f"cudaq_pulse-0.1.0rc1-cp312-cp312-{double}.whl"
     assert f"{name}: platform tags {double}, expected exactly one" in problems
-    assert "missing cudaq_pulse cp312-abi3 wheel for linux-x86_64" in problems
+    assert "missing cudaq_pulse cp312-cp312 wheel for linux-x86_64" in problems
 
 
 def test_a_bundle_file_must_carry_its_version_and_fit(tmp_path):
     check = _load("check-dist")
     dist = _bundle(tmp_path)
-    wheel = "cudaq_pulse-0.1.0rc1-cp312-abi3-macosx_11_0_arm64.whl"
+    wheel = "cudaq_pulse-0.1.0rc1-cp312-cp312-macosx_11_0_arm64.whl"
     (dist / wheel).unlink()
     _dist_file(
-        dist, "cudaq-pulse", "0.1.0rc1", "cp312-abi3-macosx_11_0_arm64", meta_version="0.1.0"
+        dist, "cudaq-pulse", "0.1.0rc1", "cp312-cp312-macosx_11_0_arm64", meta_version="0.1.0"
     )
     _dist_file(
         dist, "cudaq-pulse-tools", "0.1.0rc1", "py3-none-manylinux_2_28_aarch64", size=1 << 20
@@ -381,10 +381,10 @@ def test_bundle_digests(tmp_path):
     (dist.parent / check.SUMS).write_text(check.render_sums(files))
     assert check.verify_sums(dist.parent, files) == []
     (dist / "cudaq_pulse-0.1.0rc1.tar.gz").write_bytes(b"changed")
-    _dist_file(dist, "cudaq-pulse", "0.1.0rc1", "cp312-abi3-linux_x86_64")
+    _dist_file(dist, "cudaq-pulse", "0.1.0rc1", "cp312-cp312-linux_x86_64")
     problems = check.verify_sums(dist.parent, sorted(dist.iterdir()))
     assert problems == [
-        "SHA256SUMS does not list cudaq_pulse-0.1.0rc1-cp312-abi3-linux_x86_64.whl",
+        "SHA256SUMS does not list cudaq_pulse-0.1.0rc1-cp312-cp312-linux_x86_64.whl",
         "cudaq_pulse-0.1.0rc1.tar.gz: SHA-256 differs from SHA256SUMS",
     ]
     manifest = json.loads(check.manifest(files[:1], "0.1.0rc1"))
@@ -527,8 +527,8 @@ def test_limited_api_from_pyproject():
     with (_TOOLS.parent / "pyproject.toml").open("rb") as f:
         config = tomllib.load(f)
 
-    api = config["tool"]["scikit-build"]["wheel"]["py-api"]
-    minor = int(api[3:])
+    floor = config["project"]["requires-python"]
+    minor = int(floor.removeprefix(">=3."))
     expected = f"0x{((3 << 24) | (minor << 16)):08X}"
 
     assert tool.limited_api() == expected
@@ -537,17 +537,17 @@ def test_limited_api_from_pyproject():
 @pytest.mark.parametrize(
     "api, expected",
     [
-        ("cp313", "0x030D0000"),
-        ("abi3", None),
+        (">=3.13", "0x030D0000"),
+        (">=3.12,<3.15", None),
     ],
 )
 def test_limited_api_from_temporary_config(tmp_path, monkeypatch, api, expected):
     tool = _load("check-limited-api")
-    (tmp_path / "pyproject.toml").write_text(f'[tool.scikit-build.wheel]\npy-api = "{api}"\n')
+    (tmp_path / "pyproject.toml").write_text(f'[project]\nrequires-python = "{api}"\n')
     monkeypatch.setattr(tool, "ROOT", tmp_path)
 
     if expected is None:
-        with pytest.raises(SystemExit, match="is not cp3XX"):
+        with pytest.raises(SystemExit, match="is not >=3.X"):
             tool.limited_api()
     else:
         assert tool.limited_api() == expected

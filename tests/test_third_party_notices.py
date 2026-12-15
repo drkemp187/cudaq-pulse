@@ -263,10 +263,10 @@ def _wheel(
         "cudaq_pulse/py.typed": "",
         "cudaq_pulse/ops/__init__.py": "__all__ = []\n",
         "cudaq_pulse/_native/_cudaq_pulse_native.pyi": "",
-        "cudaq_pulse/_native/_cudaq_pulse_native.abi3.so": "",
+        "cudaq_pulse/_native/_cudaq_pulse_native.cpython-312-darwin.so": "",
         "cudaq_pulse/backends/__init__.py": "",
         "cudaq_pulse/backends/_walk_native.pyi": "",
-        "cudaq_pulse/backends/_walk_native.abi3.so": "",
+        "cudaq_pulse/backends/_walk_native.cpython-312-darwin.so": "",
         "cudaq_pulse/quantum_systems/calibrations/transmon_surface17.json": "{}",
     }
     for name in checker._licenses(_ROOT):
@@ -292,7 +292,7 @@ def _wheel(
         f"License-File: {f}" for f in (checker._licenses(_ROOT) if declared is None else declared)
     ]
     files[f"{dist_info}/METADATA"] = "\n".join(metadata) + "\n\n"
-    path = tmp_path / "cudaq_pulse-0.1.0-cp312-abi3-macosx_11_0_arm64.whl"
+    path = tmp_path / "cudaq_pulse-0.1.0-cp312-cp312-macosx_11_0_arm64.whl"
     with zipfile.ZipFile(path, "w") as archive:
         for name, content in files.items():
             archive.writestr(name, content)
@@ -321,7 +321,10 @@ def test_wheel_contents_checks_all_workflow_files(tmp_path, checker, monkeypatch
 
 @pytest.mark.parametrize(
     "dropped",
-    ["cudaq_pulse/backends/_walk_native.abi3.so", "cudaq_pulse/backends/_walk_native.pyi"],
+    [
+        "cudaq_pulse/backends/_walk_native.cpython-312-darwin.so",
+        "cudaq_pulse/backends/_walk_native.pyi",
+    ],
 )
 def test_the_walks_extension_and_its_stub_are_required(tmp_path, checker, dropped):
     problems = _problems(checker, _wheel(tmp_path, checker, drop=[dropped]))

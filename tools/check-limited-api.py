@@ -6,16 +6,17 @@
 Usage:
     python tools/check-limited-api.py BUILD_DIR
 
-The abi3 wheels build the extension with ``Py_LIMITED_API`` set to the
-version of pyproject.toml's ``wheel.py-api`` (``cp312`` is ``0x030C0000``),
-which hides the C API's macros and internals, such as ``PyList_SET_ITEM``.
-A development build finds no stable ABI to build against and never sets it,
-so code that only a wheel build rejects passes every other job. This
+The wheels build the extension against the full C API, one per CPython,
+but its sources keep a form for the limited API (``Py_LIMITED_API``, which
+hides the C API's macros and internals, such as ``PyList_SET_ITEM``), so
+that a stable-ABI build of it stays possible. Nothing else builds that
+form, so code that breaks it passes every other job. This
 compiles the extension's own sources (``core/mlir/bindings``) with the
-commands BUILD_DIR's ninja build runs, plus ``-fsyntax-only`` and that
-define, and exits 1 if one fails; the same for the walk's extension
-(``core/walk``). BUILD_DIR must be a GIL build: a
-free-threaded CPython has no limited API before 3.15.
+commands BUILD_DIR's ninja build runs, plus ``-fsyntax-only`` and
+``Py_LIMITED_API`` set to the oldest CPython of pyproject.toml's
+``requires-python`` (``>=3.12`` is ``0x030C0000``), and exits 1 if one
+fails; the same for the walk's extension (``core/walk``). BUILD_DIR must
+be a GIL build: a free-threaded CPython has no limited API before 3.15.
 """
 
 from __future__ import annotations
@@ -42,12 +43,12 @@ _ALONE = {"-c", "-MD", "-MMD"}
 
 
 def limited_api() -> str:
-    """``Py_LIMITED_API`` for pyproject.toml's ``wheel.py-api``."""
+    """``Py_LIMITED_API`` for pyproject.toml's oldest CPython (``requires-python``)."""
     with (ROOT / "pyproject.toml").open("rb") as f:
-        api = tomllib.load(f)["tool"]["scikit-build"]["wheel"]["py-api"]
-    match = re.fullmatch(r"cp3(\d+)", api)
+        floor = tomllib.load(f)["project"]["requires-python"]
+    match = re.fullmatch(r">=\s*3\.(\d+)", floor.strip())
     if not match:
-        raise SystemExit(f"error: wheel.py-api {api!r} is not cp3XX")
+        raise SystemExit(f"error: requires-python {floor!r} is not >=3.X")
     return f"0x03{int(match[1]):02X}0000"
 
 

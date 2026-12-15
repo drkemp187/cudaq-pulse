@@ -253,6 +253,11 @@ def on_a_qudit(qudit):
     drive(get_drive_line(qudit), square(20 * pulse.ns, 0.1))
 
 
+@pulse.kernel
+def on_any_qudit(qudit: pulse.Qudit):
+    drive(get_drive_line(qudit), square(20 * pulse.ns, 0.1))
+
+
 def _lower_with_a_str():
     takes_a_float.lower(pulse.quantum_system("transmon_lattice:1").qudits[0], "x")
 
@@ -296,6 +301,15 @@ def _lower_with_a_str():
             pulse.InvalidTypeError,
             "on_a_qudit() is specialized on qudit; inspect one specialization with .lower(...)",
         ),
+        (
+            lambda: pulse.compile(
+                on_any_qudit, quantum_system=pulse.quantum_system("transmon_lattice:1")
+            ).mlir(),
+            None,
+            pulse.InvalidTypeError,
+            "on_any_qudit() is built for the qudits and list lengths each call passes; "
+            "inspect one specialization with .lower(...)",
+        ),
     ],
     ids=[
         "compile-not-a-kernel",
@@ -304,6 +318,7 @@ def _lower_with_a_str():
         "cache-size-env",
         "float",
         "compiled-view-specialized",
+        "compiled-view-placed",
     ],
 )
 def test_the_kernel_api_raises_pulse_errors_of_the_built_in_class(

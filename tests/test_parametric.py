@@ -12,6 +12,7 @@ import math
 import re
 
 import cudaq_pulse as pulse
+import numpy as np
 import pytest
 from cudaq_pulse.kernel.ir_builder import Parameter
 
@@ -367,6 +368,11 @@ class TestEvaluation:
     def test_a_float_argument_must_be_a_real_number(self, parametric_amp):
         with pytest.raises(TypeError, match="argument 'amp' must be a real number, not str"):
             parametric_amp.lower(Q[0], "0.5")
+        for flag in (True, np.True_):
+            with pytest.raises(
+                pulse.InvalidTypeError, match="argument 'amp' must be a real number, not bool"
+            ):
+                parametric_amp.lower(Q[0], flag)
 
     def test_scheduling_correct_after_eval(self, parametric_amp):
         result = parametric_amp.lower(Q[0], amp=0.5)
