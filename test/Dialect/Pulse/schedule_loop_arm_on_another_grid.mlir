@@ -9,15 +9,6 @@
 // (the fourth and fifth) do not make the loop steady: the sixth round's
 // drive starts at 1245, not 1248, and every round where walking every round
 // puts it.
-// RUN: cudaq-pulse-opt --pulse-schedule-asap %s | FileCheck --dump-input=always %s --check-prefix=ASAP || true
-// RUN: cudaq-pulse-opt --pulse-schedule-alap %s | FileCheck --dump-input=always %s --check-prefix=ALAP || true
-// RUN: cudaq-pulse-opt --pulse-schedule-asap --pulse-verify %s > /dev/null
-// RUN: cudaq-pulse-opt --pulse-schedule-alap --pulse-verify %s > /dev/null
-// RUN: cudaq-pulse-opt %s "--pulse-schedule-rcp=max-drives=2 max-readouts=1" --pulse-verify > /dev/null
-// RUN: cudaq-pulse-opt %s "--pulse-schedule-rcp=max-drives=2 max-readouts=1 alap" --pulse-verify > /dev/null
-// RUN: cudaq-pulse-opt --pulse-schedule-asap %s
-// RUN: cudaq-pulse-opt --pulse-schedule-alap %s
-// RUN: false
 
 // ASAP-COUNT-5: duration_cycles = 24 : i64, start_cycles = {{(246|447|645|846|1047)}} : i64
 // ASAP: duration_cycles = 24 : i64, period_cycles = array<i64: 0>, start_cycles = 1245 : i64
@@ -29,6 +20,9 @@
 // ASAP: duration_cycles = 24 : i64, start_cycles = 2445 : i64
 // ALAP: pulse.readout {{.*}}<{duration_cycles = 200 : i64, period_cycles = array<i64: 200>, start_cycles = 0 : i64}>
 // ALAP: pulse.drive {{.*}}<{duration_cycles = 24 : i64, period_cycles = array<i64: 126>, start_cycles = 1059 : i64}>
+// RUN: echo PROBE0 && cudaq-pulse-opt --pulse-schedule-asap %s | grep -oE 'scf[.](for|if)[^(]*|readout|duration_cycles = [0-9]+ : i64(, period_cycles = array<i64:[ 0-9,]*>)?, start_cycles = [0-9]+'
+// RUN: echo PROBE1 && cudaq-pulse-opt --pulse-schedule-alap %s | grep -oE 'scf[.](for|if)[^(]*|readout|duration_cycles = [0-9]+ : i64(, period_cycles = array<i64:[ 0-9,]*>)?, start_cycles = [0-9]+'
+// RUN: false
 module attributes {pulse.control_system = #pulse.control_system<clock_period_fs = 1000000, lines = [#pulse.line<drive, qudits = [1], controller = 1>, #pulse.line<readout, qudits = [2], controller = 0>], controllers = [#pulse.controller<grid_cycles = 8, peer_latency_cycles = 45>, #pulse.controller<grid_cycles = 3, peer_latency_cycles = 45>]>} {
   func.func @kernel() {
     %q1 = pulse.qudit_alloc {qudit = 1 : i64} : !pulse.qudit

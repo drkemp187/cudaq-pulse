@@ -8,15 +8,14 @@
 // is written as when every round is simulated: the first two inner rounds
 // peeled, the last two a loop (rounds 2 to 4), in every outer round and in
 // the last, not every inner round written out.
-// RUN: cudaq-pulse-opt %s "--pulse-schedule-rcp=max-drives=2 max-readouts=1 alap" --pulse-verify | FileCheck --dump-input=always %s || true
-// RUN: cudaq-pulse-opt %s "--pulse-schedule-rcp=max-drives=2 max-readouts=1 alap" --pulse-verify
-// RUN: false
 
 // CHECK: scf.for %{{.*}} = %c0 to %c5 step
 // CHECK: scf.for %{{.*}} = %c2{{.*}} to %c4{{.*}} step
 // CHECK: period_cycles = array<i64: 160, 40>
 // CHECK: scf.for %{{.*}} = %c2{{.*}} to %c4{{.*}} step
 // CHECK: period_cycles = array<i64: 32>
+// RUN: echo PROBE0 && cudaq-pulse-opt %s "--pulse-schedule-rcp=max-drives=2 max-readouts=1 alap" --pulse-verify | grep -oE 'scf[.](for|if)[^(]*|readout|duration_cycles = [0-9]+ : i64(, period_cycles = array<i64:[ 0-9,]*>)?, start_cycles = [0-9]+'
+// RUN: false
 module attributes {pulse.control_system = #pulse.control_system<clock_period_fs = 1000000, lines = [#pulse.line<drive, qudits = [1], controller = 1>, #pulse.line<drive, qudits = [3], controller = 1>], controllers = [#pulse.controller<grid_cycles = 3>, #pulse.controller<>]>} {
   func.func @kernel() {
     %q1 = pulse.qudit_alloc {qudit = 1 : i64} : !pulse.qudit
