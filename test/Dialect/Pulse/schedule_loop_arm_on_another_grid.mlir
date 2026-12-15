@@ -9,12 +9,15 @@
 // (the fourth and fifth) do not make the loop steady: the sixth round's
 // drive starts at 1245, not 1248, and every round where walking every round
 // puts it.
-// RUN: cudaq-pulse-opt --pulse-schedule-asap %s | FileCheck %s --check-prefix=ASAP
-// RUN: cudaq-pulse-opt --pulse-schedule-alap %s | FileCheck %s --check-prefix=ALAP
+// RUN: cudaq-pulse-opt --pulse-schedule-asap %s | FileCheck --dump-input=always %s --check-prefix=ASAP || true
+// RUN: cudaq-pulse-opt --pulse-schedule-alap %s | FileCheck --dump-input=always %s --check-prefix=ALAP || true
 // RUN: cudaq-pulse-opt --pulse-schedule-asap --pulse-verify %s > /dev/null
 // RUN: cudaq-pulse-opt --pulse-schedule-alap --pulse-verify %s > /dev/null
 // RUN: cudaq-pulse-opt %s "--pulse-schedule-rcp=max-drives=2 max-readouts=1" --pulse-verify > /dev/null
 // RUN: cudaq-pulse-opt %s "--pulse-schedule-rcp=max-drives=2 max-readouts=1 alap" --pulse-verify > /dev/null
+// RUN: cudaq-pulse-opt --pulse-schedule-asap %s
+// RUN: cudaq-pulse-opt --pulse-schedule-alap %s
+// RUN: false
 
 // ASAP-COUNT-5: duration_cycles = 24 : i64, start_cycles = {{(246|447|645|846|1047)}} : i64
 // ASAP: duration_cycles = 24 : i64, period_cycles = array<i64: 0>, start_cycles = 1245 : i64

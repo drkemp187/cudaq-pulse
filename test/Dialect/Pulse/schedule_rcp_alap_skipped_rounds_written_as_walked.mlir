@@ -8,7 +8,9 @@
 // is written as when every round is simulated: the first two inner rounds
 // peeled, the last two a loop (rounds 2 to 4), in every outer round and in
 // the last, not every inner round written out.
-// RUN: cudaq-pulse-opt %s "--pulse-schedule-rcp=max-drives=2 max-readouts=1 alap" --pulse-verify | FileCheck %s
+// RUN: cudaq-pulse-opt %s "--pulse-schedule-rcp=max-drives=2 max-readouts=1 alap" --pulse-verify | FileCheck --dump-input=always %s || true
+// RUN: cudaq-pulse-opt %s "--pulse-schedule-rcp=max-drives=2 max-readouts=1 alap" --pulse-verify
+// RUN: false
 
 // CHECK: scf.for %{{.*}} = %c0 to %c5 step
 // CHECK: scf.for %{{.*}} = %c2{{.*}} to %c4{{.*}} step
