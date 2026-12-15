@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -37,6 +38,7 @@
 #include <utility>
 #include <vector>
 
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallPtrSet.h"
 
 #include "ControllerExpressions.h"
@@ -820,6 +822,16 @@ struct ControllerWalk : ControllerExpressions {
   uint64_t nextUpdate = 0;
   // How many phases the walk has set (`pulse.set_phase`).
   uint64_t phaseSets = 0;
+  // The changes of a frequency in the rounds of a rolled loop walked that
+  // took effect later than their start (held back to a pulse): how many,
+  // the latest start of one and the earliest reach one took effect at, and
+  // whether a loop inside moved one on unwalked.
+  struct HeldRetunes {
+    uint64_t count = 0;
+    int64_t latest = std::numeric_limits<int64_t>::min();
+    int64_t reach = std::numeric_limits<int64_t>::max();
+    bool unseen = false;
+  } heldRetunes;
 
   /// With `persistent`, the line each tone last played on.
   std::map<mlir::Operation *, int64_t> playedOn;
@@ -1834,7 +1846,14 @@ struct ControllerWalk : ControllerExpressions {
       Frame &frame = frameOf(op->getOperand(0), true);
       if (runTime && !tracked.empty())
         frameChange(op, name.drop_front(6));
-      frame.advanceTo(pulse::scheduledStart(op, iteration));
+      std::optional<int64_t> start = pulse::scheduledStart(op, iteration);
+      if (name.ends_with("_frequency") && start && *start < frame.reach)
+          [[unlikely]] {
+        ++heldRetunes.count;
+        heldRetunes.latest = std::max(heldRetunes.latest, *start);
+        heldRetunes.reach = std::min(heldRetunes.reach, frame.reach);
+      }
+      frame.advanceTo(start);
       if (name == "pulse.shift_phase") {
         shiftBy(frame, value);
       } else if (name == "pulse.set_phase") {
@@ -2232,7 +2251,52 @@ struct ControllerWalk : ControllerExpressions {
     return true;
   }
 
-  void rolled(mlir::scf::ForOp loop, int64_t trips) {
+  /// Whether each tone moves on alike from `one` (after a round) to `two`
+  /// (after the next) and from `two` to now (after the one after it): a
+  /// tone a round retunes by a shift is retuned by as much in each, its
+  /// reach moving on as much a round; at least one is.
+  bool rampsAlike(const llvm::DenseMap<mlir::Operation *, Frame> &one,
+                  const llvm::DenseMap<mlir::Operation *, Frame> &two) {
+    auto toneIn = [&](const llvm::DenseMap<mlir::Operation *, Frame> &in,
+                      mlir::Operation *root) {
+      auto found = in.find(root);
+      return found == in.end() ? startTone(root) : found->second;
+    };
+    bool ramps = false;
+    for (const auto &[root, z] : frames) {
+      Frame x = toneIn(one, root), y = toneIn(two, root);
+      if (!same(x.frameFrequencyHz, z.frameFrequencyHz) ||
+          !same(y.frameFrequencyHz, z.frameFrequencyHz))
+        return false;
+      if (same(x.frequencyHz, y.frequencyHz) &&
+          same(y.frequencyHz, z.frequencyHz))
+        continue;
+      if (z.frequencyHz - y.frequencyHz != y.frequencyHz - x.frequencyHz ||
+          z.reach - y.reach != y.reach - x.reach)
+        return false;
+      ramps = true;
+    }
+    return ramps;
+  }
+
+  /// `loop` of `trips` rounds exported rolled. Rounds before `start` are
+  /// walked one by one; `ramp`: the rounds from `start` on retune a tone by
+  /// a shift (rampsAlike), and are compared from there.
+  void rolled(mlir::scf::ForOp loop, int64_t trips, int64_t start = 0,
+              bool ramp = false) {
+    HeldRetunes around = heldRetunes;
+    heldRetunes = HeldRetunes();
+    auto done = llvm::make_scope_exit([&] {
+      // The loop around sees these as held back in its round.
+      if (heldRetunes.count != 0)
+        around.count += heldRetunes.count, around.unseen = true;
+      heldRetunes = around;
+    });
+    rolledFrom(loop, trips, start, ramp);
+  }
+
+  void rolledFrom(mlir::scf::ForOp loop, int64_t trips, int64_t start,
+                  bool ramp) {
     State entry = save();
     // A body that changes or plays a tracked tone's frame lists frame
     // changes that differ from one iteration to the next.
@@ -2246,6 +2310,15 @@ struct ControllerWalk : ControllerExpressions {
     };
     size_t depth = iteration.size();
     iteration.push_back(0);
+    for (int64_t k = 0; k < start; ++k) {
+      iteration.back() = k;
+      block(*loop.getBody());
+    }
+    iteration.back() = start;
+    heldRetunes = HeldRetunes();
+    std::optional<SegmentWalk::Mark> startMark;
+    if (segments && start)
+      startMark = segments->mark();
     auto frames0 = frames;
     size_t a0 = result.size();
     uint64_t setsBefore = phaseSets;
@@ -2253,11 +2326,11 @@ struct ControllerWalk : ControllerExpressions {
     // A phase the body sets starts every iteration but the first alike, so
     // only the iterations after the first move it by the same amount.
     // Two iterations are one step apart whatever the body does.
-    bool setsPhase = phaseSets != setsBefore && trips >= 3;
+    bool setsPhase = phaseSets != setsBefore && trips - start >= 3;
     // The segments at the start of each iteration walked, and after the last.
     std::array<SegmentWalk::Mark, 4> marks;
     if (segments) {
-      marks[0] = entry.segments;
+      marks[0] = startMark ? *startMark : entry.segments;
       marks[1] = segments->mark();
     }
     // The states before and after the first iteration exported rolled.
@@ -2265,18 +2338,34 @@ struct ControllerWalk : ControllerExpressions {
     auto reachedNext = reached;
     auto latestNext = latest;
     size_t a1 = result.size();
-    iteration.back() = 1;
+    iteration.back() = start + 1;
     block(*loop.getBody());
     size_t a2 = result.size();
     if (segments)
       marks[2] = segments->mark();
-    int64_t first = 0;
+    int64_t first = start;
     size_t a = a0, b = a1, e = a2;
     bool retunes = !sameFrequencies(framesFirst, framesNext);
+    // The tones after the round before the first exported, where the rounds
+    // retune a tone by a shift.
+    std::optional<llvm::DenseMap<mlir::Operation *, Frame>> rampFrom;
     if (retunes || setsPhase) {
-      first = 1;
-      bool repeats = trips >= 3 && sameFrequencies(framesNext, frames);
-      if (repeats) {
+      first = start + 1;
+      bool repeats = trips - start >= 3 && sameFrequencies(framesNext, frames);
+      if (!repeats && retunes && !setsPhase && trips - start >= 4)
+          [[unlikely]] {
+        // Each round may retune by as much: a third round decides.
+        rampFrom = framesNext;
+        framesFirst = std::move(framesNext);
+        framesNext = frames;
+        reachedNext = reached;
+        latestNext = latest;
+        iteration.back() = start + 2;
+        block(*loop.getBody());
+        if (segments)
+          marks[3] = segments->mark();
+        a = a1, b = a2, e = result.size();
+      } else if (repeats) {
         // A body that sets a phase and no frequency may still step from
         // its first iteration as from every later one (a phase set before
         // the body's pulses): what the loop needs to be exported from its
@@ -2295,7 +2384,7 @@ struct ControllerWalk : ControllerExpressions {
         framesNext = frames;
         reachedNext = reached;
         latestNext = latest;
-        iteration.back() = 2;
+        iteration.back() = start + 2;
         block(*loop.getBody());
         if (segments)
           marks[3] = segments->mark();
@@ -2303,8 +2392,8 @@ struct ControllerWalk : ControllerExpressions {
         if (second && firstInStep(a0, a1, a2, e, tonesSecond, framesNext,
                                   reachedSecond, reachedNext, marks)) {
           restore(*second);
-          iteration.back() = 1;
-          first = 0;
+          iteration.back() = start + 1;
+          first = start;
           a = a0, b = a1, e = a2;
           framesNext = std::move(tonesSecond);
           reachedNext = std::move(reachedSecond);
@@ -2318,8 +2407,32 @@ struct ControllerWalk : ControllerExpressions {
         e && !tracks() ? periodOf(a, b, e, false) : std::optional<int64_t>();
     // The iterations exported rolled open as many segments each.
     if (period && segments &&
-        !SegmentWalk::steady(llvm::ArrayRef(marks).slice(first, 3)))
+        !SegmentWalk::steady(llvm::ArrayRef(marks).slice(first - start, 3)))
       period.reset();
+    // A change of a frequency held back to a pulse in the rounds compared
+    // stays held back to it in every later one: the latest one, moved on to
+    // the last round, still starts before that pulse ends.
+    auto heldToTheEnd = [&] {
+      if (heldRetunes.count == 0)
+        return true;
+      std::optional<int64_t> last =
+          checkedMul(trips - first - 2, std::max<int64_t>(*period, 0));
+      return !heldRetunes.unseen && last &&
+             heldRetunes.latest + *last <= heldRetunes.reach;
+    };
+    if (rampFrom && period &&
+        (!rampsAlike(*rampFrom, framesNext) || !heldToTheEnd())) [[unlikely]] {
+      // A change of the first rounds took effect later than its start (held
+      // back to a pulse before the loop): the rounds are compared again
+      // further on, from twice as many rounds each time.
+      int64_t next = ramp ? 2 * (start + 3) : start + 3;
+      if (trips - next >= 4) {
+        iteration.pop_back();
+        restore(entry);
+        return rolledFrom(loop, trips, next, true);
+      }
+      period.reset();
+    }
 
     std::vector<ControllerRecord::Step> steps;
     std::vector<pulse::Turns> stepTurns;
@@ -2362,8 +2475,29 @@ struct ControllerWalk : ControllerExpressions {
           found == framesNext.end() ? startTone(root) : found->second;
       // Both as held at their reach: the phase and the reach move alike.
       int64_t reach = frame.reach + more * (frame.reach - before.reach);
-      if (frame.held != before.held ||
-          frame.frequencyHz != frame.frameFrequencyHz) {
+      if (rampFrom && frame.frequencyHz != before.frequencyHz) [[unlikely]] {
+        // Retuned by as much each round: the turn of a round grows by as
+        // much each round, more * (more + 1) / 2 times over.
+        auto found = rampFrom->find(root);
+        Frame earlier =
+            found == rampFrom->end() ? startTone(root) : found->second;
+        const pulse::TurnGrid &grid = turns();
+        pulse::Turns x = phaseAt(earlier, earlier.reach),
+                     y = phaseAt(before, before.reach),
+                     z = phaseAt(frame, frame.reach);
+        pulse::Turns moved = extend(grid, y, z, more);
+        if (moved.known() && x.known()) {
+          pulse::Turns growth = grid.minus(grid.minus(z, y), grid.minus(y, x));
+          int64_t half = more % 2 == 0 ? more / 2 : (more + 1) / 2;
+          int64_t whole = more % 2 == 0 ? more + 1 : more;
+          moved = grid.plus(moved, grid.times(grid.times(growth, half), whole));
+        }
+        frame.frequencyHz += static_cast<double>(more) *
+                             (frame.frequencyHz - before.frequencyHz);
+        frame.reach = reach;
+        hold(frame, moved, reach);
+      } else if (frame.held != before.held ||
+                 frame.frequencyHz != frame.frameFrequencyHz) {
         pulse::Turns moved = extend(turns(), phaseAt(before, before.reach),
                                     phaseAt(frame, frame.reach), more);
         frame.reach = reach;

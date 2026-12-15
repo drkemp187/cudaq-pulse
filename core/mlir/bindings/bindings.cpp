@@ -2922,7 +2922,11 @@ struct ControllerEventWalk : ControllerExpressions {
       if constexpr (RunTime)
         if (!tracked.empty())
           frameChange(op, name.drop_front(6));
-      advanceTo(frame, pulse::scheduledStart(op, iteration));
+      std::optional<int64_t> start = pulse::scheduledStart(op, iteration);
+      if (summarizing && name.ends_with("_frequency") && start &&
+          *start < frame.cycles) [[unlikely]]
+        heldRetune(*start, frame.cycles);
+      advanceTo(frame, start);
       if (name == "pulse.shift_phase")
         frame.phase = turns().plus(frame.phase, turns().value(value));
       else if (name == "pulse.set_phase")
@@ -3023,6 +3027,22 @@ struct ControllerEventWalk : ControllerExpressions {
   /// (advanceTones).
   bool summarize = false;
   static constexpr int64_t kSummarizeAfter = 64;
+  /// The loops being summarized, and how many changes of a frequency in
+  /// them took effect later than their start (held back to a pulse).
+  int32_t summarizing = 0;
+  struct HeldRetunes {
+    uint64_t count = 0;
+    // The latest start of one, and the earliest cycle one took effect at.
+    int64_t latest = std::numeric_limits<int64_t>::min();
+    int64_t reach = std::numeric_limits<int64_t>::max();
+    // A loop inside moved one on unwalked: its starts are not all seen.
+    bool unseen = false;
+  } heldRetunes;
+  void heldRetune(int64_t start, int64_t reach) {
+    ++heldRetunes.count;
+    heldRetunes.latest = std::max(heldRetunes.latest, start);
+    heldRetunes.reach = std::min(heldRetunes.reach, reach);
+  }
   /// The events a summarizing walk plays at most, loops that do not repeat
   /// played out.
   static constexpr size_t kMaxEvents = size_t(1) << 22;
@@ -3053,46 +3073,116 @@ struct ControllerEventWalk : ControllerExpressions {
     return {result.size(), repeats.size(), nextBranch, known.size()};
   }
 
+  static std::length_error playsTooMany() {
+    return std::length_error(
+        "the controller check plays more than " + std::to_string(kMaxEvents) +
+        " events of a rolled loop whose iterations do not repeat one period "
+        "apart; give the loop fewer iterations, or sync its lines so that "
+        "every iteration plays alike");
+  }
+
+  /// Whether a tone's frequency after the iteration just walked differs
+  /// from `before`'s: a body that retunes a tone by a shift.
+  bool retuned(const llvm::DenseMap<mlir::Operation *, Frame> &before) const {
+    for (const auto &[root, frame] : frames) {
+      auto found = before.find(root);
+      if (found != before.end() &&
+          frame.frequencyHz != found->second.frequencyHz)
+        return true;
+    }
+    return false;
+  }
+
   template <bool RunTime>
   LLVM_ATTRIBUTE_NOINLINE void summarizeLoop(mlir::Block &body, int64_t trips) {
+    // The iterations before `base` are walked; base to base + 2 are walked
+    // to compare. A body that shifts a tone's frequency moves it on by as
+    // much every iteration: the tones after iteration base are kept to
+    // check that (`ramp`), and where its changes take effect later than
+    // their start in the first iterations (held back to a pulse before the
+    // loop), the loop is walked further, to twice as many iterations each
+    // time, and compared again there.
+    int64_t base = 0;
+    bool ramp = false;
+    llvm::DenseMap<mlir::Operation *, Frame> framesZero;
+    ++summarizing;
+    HeldRetunes around = heldRetunes;
+    auto done = llvm::make_scope_exit([&] {
+      --summarizing;
+      // The loop around sees these as held back in its iteration.
+      if (heldRetunes.count != 0)
+        around.count += heldRetunes.count, around.unseen = true;
+      heldRetunes = around;
+    });
+  again:
+    heldRetunes = HeldRetunes();
     Mark zero = mark();
     std::array<SegmentWalk::Mark, 4> segmentStates;
     segmentStates[0] = segmentsNow();
-    iteration.back() = 0;
+    iteration.back() = base;
     block<RunTime>(body);
     Mark one = mark();
     segmentStates[1] = segmentsNow();
-    iteration.back() = 1;
+    if (ramp)
+      framesZero = frames;
+    iteration.back() = base + 1;
     block<RunTime>(body);
     Mark two = mark();
     segmentStates[2] = segmentsNow();
     auto framesOne = frames;
     auto reachedOne = reached;
     auto latestOne = latest;
-    iteration.back() = 2;
+    iteration.back() = base + 2;
     block<RunTime>(body);
     Mark three = mark();
     segmentStates[3] = segmentsNow();
     std::map<int64_t, int64_t> periods;
     auto period = repeating(zero, one, two, three, framesOne, reachedOne,
-                            latestOne, periods);
+                            latestOne, periods, ramp ? &framesZero : nullptr);
+    // A change of a frequency held back to a pulse in the iterations
+    // compared stays held back to it in every later one: the latest one,
+    // moved on to the last iteration, still starts before that pulse ends.
+    if (period && ramp && heldRetunes.count != 0) [[unlikely]] {
+      std::optional<int64_t> last =
+          checkedMul(trips - base - 3, std::max<int64_t>(*period, 0));
+      if (*period < 0 || heldRetunes.unseen || !last ||
+          heldRetunes.latest + *last > heldRetunes.reach)
+        period.reset();
+    }
     if constexpr (RunTime)
       if (period && !sameRunTime(zero, one, two, three))
         period.reset();
     if (period && segmentWalk && !SegmentWalk::steady(segmentStates))
       period.reset();
+    if (!period && (ramp || retuned(framesOne))) [[unlikely]] {
+      // The next iterations compared: base + 3 on at first, then the
+      // iterations walked out to twice as many.
+      int64_t next = ramp ? 2 * (base + 3) : base + 3;
+      if (trips - next >= 3) {
+        for (int64_t k = base + 3; k < next; ++k) {
+          if (!RunTime && result.size() > kMaxEvents)
+            throw playsTooMany();
+          iteration.back() = k;
+          block<RunTime>(body);
+        }
+        base = next;
+        ramp = true;
+        goto again;
+      }
+    }
+    // The iterations after base + 2, as copies of it.
+    int64_t later = trips - base - 3;
     // The segments the copies after the first open, as if visited.
-    if (period && segmentWalk &&
-        !segmentWalk->skip(trips - 3, segmentStates[2]))
+    if (period && segmentWalk && !segmentWalk->skip(later, segmentStates[2]))
       throw std::overflow_error("a rolled loop opens more than 2**63 segments");
     if (period)
-      advanceTones(framesOne, trips - 3);
+      advanceTones(framesOne, ramp ? &framesZero : nullptr, later);
     if (period && *period < 0) {
-      summarizeUnsynced(two, three, trips, reachedOne, periods);
+      summarizeUnsynced(two, three, trips - base, reachedOne, periods);
       return;
     }
     if (period) {
-      int64_t copies = trips - 2;
+      int64_t copies = trips - base - 2;
       int64_t stride = three.branch - two.branch;
       auto overflowed = [] {
         return std::overflow_error("a rolled loop runs past 2**63 cycles or "
@@ -3119,16 +3209,11 @@ struct ControllerEventWalk : ControllerExpressions {
                          stride});
       return;
     }
-    for (int64_t k = 3; k < trips; ++k) {
+    for (int64_t k = base + 3; k < trips; ++k) {
       // A walk at run time plays out a loop that does not repeat, as the
       // walk of every iteration does.
       if (!RunTime && result.size() > kMaxEvents)
-        throw std::length_error(
-            "the controller check plays more than " +
-            std::to_string(kMaxEvents) +
-            " events of a rolled loop whose iterations do not repeat one "
-            "period apart; give the loop fewer iterations, or sync its lines "
-            "so that every iteration plays alike");
+        throw playsTooMany();
       iteration.back() = k;
       block<RunTime>(body);
     }
@@ -3184,19 +3269,46 @@ struct ControllerEventWalk : ControllerExpressions {
   /// Each tone after `later` more iterations of a loop that repeats: its
   /// phase and the time it holds at move on by as much per iteration as from
   /// `before` (after iteration 1) to now (after iteration 2), the turns of an
-  /// iteration and a detuned tone's turning over a period alike.
+  /// iteration and a detuned tone's turning over a period alike. A tone the
+  /// loop retunes by a shift (`ramp`: the tones an iteration before
+  /// `before`) moves its frequency on by as much per iteration, and its
+  /// phase by a turn per iteration that grows by as much each time.
   void advanceTones(const llvm::DenseMap<mlir::Operation *, Frame> &before,
+                    const llvm::DenseMap<mlir::Operation *, Frame> *ramp,
                     int64_t later) {
     std::vector<std::pair<mlir::Operation *, Frame>> moved;
+    const pulse::TurnGrid &grid = turns();
     for (auto &[root, now] : frames) {
       const Frame &was = before.find(root)->second;
-      if (now.phase == was.phase && now.cycles == was.cycles)
+      bool retunes = now.frequencyHz != was.frequencyHz;
+      if (now.phase == was.phase && now.cycles == was.cycles && !retunes)
         continue;
       Frame after = now;
       // A phase unknown after either iteration stays unknown.
       after.phase = was.phase.known()
-                        ? extend(turns(), was.phase, now.phase, later)
+                        ? extend(grid, was.phase, now.phase, later)
                         : pulse::Turns::unknown();
+      auto first = ramp ? ramp->find(root) : decltype(ramp->find(root))();
+      if (retunes && (!ramp || first == ramp->end())) [[unlikely]] {
+        after.phase = pulse::Turns::unknown();
+      } else if (retunes) [[unlikely]] {
+        const Frame &earlier = first->second;
+        after.frequencyHz =
+            now.frequencyHz +
+            static_cast<double>(later) * (now.frequencyHz - was.frequencyHz);
+        if (after.phase.known() && earlier.phase.known()) {
+          // The growth of an iteration's turn, later * (later + 1) / 2 times.
+          pulse::Turns growth =
+              grid.minus(grid.minus(now.phase, was.phase),
+                         grid.minus(was.phase, earlier.phase));
+          int64_t half = later % 2 == 0 ? later / 2 : (later + 1) / 2;
+          int64_t whole = later % 2 == 0 ? later + 1 : later;
+          after.phase = grid.plus(after.phase,
+                                  grid.times(grid.times(growth, half), whole));
+        } else {
+          after.phase = pulse::Turns::unknown();
+        }
+      }
       std::optional<int64_t> shift = checkedMul(later, now.cycles - was.cycles);
       std::optional<int64_t> cycles =
           shift ? checkedAdd(now.cycles, *shift) : std::nullopt;
@@ -3320,7 +3432,8 @@ struct ControllerEventWalk : ControllerExpressions {
             const llvm::DenseMap<mlir::Operation *, std::optional<int64_t>>
                 &reachedOne,
             const llvm::DenseMap<mlir::Operation *, int64_t> &latestOne,
-            std::map<int64_t, int64_t> &periods) {
+            std::map<int64_t, int64_t> &periods,
+            const llvm::DenseMap<mlir::Operation *, Frame> *ramp) {
     const int64_t len = static_cast<int64_t>(two.event - one.event);
     const int64_t stride = two.branch - one.branch;
     if (three.event - two.event != two.event - one.event ||
@@ -3440,8 +3553,22 @@ struct ControllerEventWalk : ControllerExpressions {
     for (auto &[root, frame] : frames) {
       auto found = framesOne.find(root);
       if (found == framesOne.end() ||
-          !same(frame.frequencyHz, found->second.frequencyHz) ||
           !same(frame.frameFrequencyHz, found->second.frameFrequencyHz))
+        return std::nullopt;
+      if (same(frame.frequencyHz, found->second.frequencyHz))
+        continue;
+      // A tone retuned by as much in each iteration, its changes taking
+      // effect one period apart (`ramp`: the tones an iteration earlier).
+      // Each takes effect as much later every iteration (held back to a
+      // pulse: in none, summarizeLoop checks).
+      if (!ramp || mixed)
+        return std::nullopt;
+      auto first = ramp->find(root);
+      const Frame &was = found->second;
+      if (first == ramp->end() ||
+          frame.frequencyHz - was.frequencyHz !=
+              was.frequencyHz - first->second.frequencyHz ||
+          frame.cycles - was.cycles != was.cycles - first->second.cycles)
         return std::nullopt;
     }
     for (auto &[allocation, time] : reached) {
